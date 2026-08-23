@@ -6,8 +6,9 @@ It models a NAND flash chip, the firmware that manages it (the Flash
 Translation Layer), and the NVMe interface a computer uses to talk to it.
 No hardware needed. No external libraries. It runs on a laptop.
 
-**Status:** Phases 1–4 of 7 complete — the NAND flash model, the Flash
-Translation Layer, garbage collection, and wear levelling.
+**Status:** Phases 1–5 of 7 complete — the NAND flash model, the Flash
+Translation Layer, garbage collection, wear levelling, and the NVMe front
+end.
 
 ---
 
@@ -172,6 +173,50 @@ nothing to reclaim later, so collection does correspondingly less. On this
 workload levelling pays for itself. On one with less skew it would not, and
 the honest thing is to say which case you measured.
 
+### Phase 5 — the NVMe front end
+
+Everything above is the inside of the device. This is the outside: the
+protocol a computer uses to talk to it over PCIe.
+
+The host does not send a command anywhere. Both sides share host memory, and
+the protocol is a pair of ring buffers in it. The host writes a 64-byte
+command into a submission queue slot, then writes the new tail index to a
+doorbell register — that register write is the only thing that crosses the
+bus as a signal. The controller fetches the command itself. When it is done
+it writes a 16-byte completion and flips a **phase bit**; the host polls the
+slot it expects next and reads that one bit to know whether the entry is
+fresh.
+
+Data never travels in the command. The command carries **PRP entries** —
+addresses in host memory — and the controller DMAs into and out of that
+memory directly. That is modelled honestly here: the controller is handed a
+block of host memory at startup and every address in every command is
+bounds-checked against it, because a controller that DMAs outside what the
+host gave it is a security bug in real hardware.
+
+Implemented: Read, Write, Flush, Dataset Management (deallocate — this is
+TRIM), and Identify for both namespace and controller. PRP walking handles a
+single page, two pages, a descriptor list, and chaining between list pages.
+Failures return real NVMe status codes: LBA out of range, invalid opcode,
+invalid namespace, data transfer error.
+
+`make demo` traces one command step by step, then moves the same 128 MiB of
+writes at four different I/O sizes:
+
+```
+   LBAs     bytes    commands   doorbells     db/MiB  device ms tot  PRP lists
+       1      4096       32768       33289      260.1        17161.0          0
+       4     16384        8192        8323       65.0        17920.0       8192
+      16     65536        2048        2081       16.3        17920.0       2048
+      32    131072        1024        1041        8.1        17920.0       1024
+```
+
+Every row moves identical bytes. A doorbell is a register write across PCIe
+that moves no data, and 4 KB I/O costs **32× the doorbells per megabyte** of
+128 KB I/O. Meanwhile simulated flash time barely changes — the same pages
+get programmed either way. Larger I/O buys fewer commands, not faster flash,
+which is exactly why protocol overhead is worth measuring on its own.
+
 ## Build and run
 
 ```bash
@@ -180,7 +225,7 @@ make demo     # run the measurement tools, print the tables above
 make asan     # tests again, under AddressSanitizer and UBSan
 ```
 
-3,034 checks pass, clean under both gcc and clang with
+3,760 checks pass, clean under both gcc and clang with
 `-Wall -Wextra -Werror -Wconversion`, and clean under sanitizers.
 
 ## Layout
@@ -188,14 +233,18 @@ make asan     # tests again, under AddressSanitizer and UBSan
 ```
 include/nand.h     the flash chip's contract, and why each rule exists
 include/ftl.h      the translation layer's contract
+include/nvme.h     the protocol, and why it is shaped this way
 src/nand.c         the flash model
 src/ftl.c          the page-mapped FTL
+src/nvme.c         queues, doorbells, PRP descriptors, commands
 tests/test_nand.c  one test per flash rule
 tests/test_ftl.c   mapping tests, plus randomised read-back verification
+tests/test_nvme.c  queue mechanics, DMA descriptors, command statuses
 tests/test.h       a small test framework
 tools/demo_fill.c  fills a drive with collection off - the "before" numbers
 tools/demo_gc.c    measures what collection costs - the "after" numbers
 tools/demo_wl.c    measures wear evenness and drive lifetime
+tools/demo_nvme.c  traces the protocol, then measures its overhead
 docs/ROADMAP.md    the seven phases
 docs/DESIGN_DECISIONS.md   every choice, its alternatives, and why
 docs/INTERVIEW.md  questions this project invites, and the answers
@@ -208,7 +257,7 @@ docs/BUILD_LOG.md  what was built when
 2. ✅ Page-mapped FTL — the translation table and the write path
 3. ✅ Garbage collection — measure write amplification
 4. ✅ Wear levelling — measure erase spread and drive lifetime
-5. ⬜ NVMe front end — command queues, doorbells, PRP descriptors
+5. ✅ NVMe front end — command queues, doorbells, PRP descriptors
 6. ⬜ Workload generator and metrics — IOPS, p99 latency, WAF
 7. ⬜ Power-loss recovery — rebuild the map from OOB after a crash
 

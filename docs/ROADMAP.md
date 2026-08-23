@@ -80,7 +80,7 @@ blocks hold hot data.
 
 ---
 
-### Phase 5 — NVMe front end ⬜
+### Phase 5 — NVMe front end ✅
 
 How the computer actually talks to the drive. A submission queue and a
 completion queue, both ring buffers in memory. The host writes a 64-byte
@@ -95,8 +95,10 @@ should be copied to or from.
 This is the "storage interface protocols via PCIe" part. PCIe is the wire
 underneath; the queue protocol is what you are implementing.
 
-**Ends with:** a host-side test that submits commands through the real queue
-path rather than calling the FTL directly.
+**Ended with:** 726 checks driving the drive entirely through the queues,
+including a randomised read-back test that never touches the FTL directly.
+Protocol overhead measured on its own: 260 doorbells per MiB at 4 KB I/O
+against 8.1 at 128 KB, with flash time flat across both.
 
 ---
 

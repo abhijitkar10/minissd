@@ -19,7 +19,7 @@ the code print.** Run `make test`, look at the output, then talk.
 > policy and watch write amplification move.
 
 *(Two of the three layers are built. Say what is done, not what is planned —
-"I'm on phase 5 of 7, the NVMe front end" is a perfectly good answer, and it
+"I'm on phase 6 of 7, the mapping cache" is a perfectly good answer, and it
 invites the follow-up you actually want.)*
 
 ---
@@ -381,11 +381,119 @@ say it is untuned, and that sweeping it is the obvious next experiment.
 
 ---
 
+## Phase 5 questions
+
+### "Walk me through what happens when the operating system writes a block."
+
+The host puts the data in its own memory and leaves it there. Then it writes
+a 64-byte command into the next free slot of the submission queue — a ring
+buffer that also lives in host memory — and that command carries the opcode,
+the starting LBA, a block count, and PRP entries, which are addresses of the
+data. Then it writes the new tail index to a doorbell register on the
+controller. That register write is the only thing that actually crosses the
+bus as a signal.
+
+The controller fetches the command over PCIe when it is ready, DMAs the data
+out of host memory itself, hands it to the FTL, and writes a 16-byte
+completion into the completion queue with a phase bit set. The host has been
+polling the slot it expects next; it sees the phase bit it is looking for,
+knows the entry is fresh, matches the command identifier to the request it
+issued, and rings the completion doorbell.
+
+The key point is that the data never travels in the command, and the host
+never waits on the bus. It hands over addresses and gets on with something
+else.
+
+### "What is the phase bit for?"
+
+The completion queue is a ring, so the host cannot tell a fresh entry from a
+stale one by looking at the contents — the previous lap's data is still
+sitting there. The controller writes 1 into the phase bit on its first lap,
+0 on the next, 1 on the one after. The host knows which lap it is on, so one
+bit tells it whether the slot in front of it is new. No sequence numbers, no
+clearing entries, no second round trip.
+
+### "You had a bug there. What was it?"
+
+I used one variable for the phase bit instead of two. The controller flips
+its phase when its tail wraps; the host flips its expectation when its head
+wraps. Those are different events — the controller can be a full lap ahead.
+With one shared field, everything worked perfectly until the ring wrapped for
+the first time, and then the host compared a freshly written entry against
+the new value, concluded it was stale, and every command after that appeared
+to hang.
+
+It passed every test until the eighth command on an eight-entry queue. That
+is why the queue-mechanics test deliberately runs three times around the ring
+and counts the flips.
+
+### "What is a PRP entry?"
+
+The address of a page of host memory. The command carries two of them. PRP1
+is the first buffer and may start at any offset. If what is left fits in one
+more page, PRP2 is that page directly. If more is left, PRP2 is the address
+of a PRP *list* — a page full of 8-byte addresses, one per page of data — and
+if the transfer is long enough that the list itself does not fit in a page,
+the last entry of the list points to the next list instead of to data.
+
+That last part is why a single command can describe a transfer far bigger
+than one page of descriptors, and it is the path most people never test. I
+made the PRP page size a controller field so my tests can use 256-byte pages
+and reach the chaining code with a few kilobytes instead of megabytes.
+
+### "Why does scatter/gather exist at all?"
+
+Because the host's buffer is virtually contiguous but physically is not — the
+operating system hands out pages from wherever it has them. The drive sees
+one contiguous LBA range; the memory behind it is scattered. PRP entries are
+how those two views get reconciled without the host copying anything into a
+contiguous buffer first. There is a test that deliberately lists the pages of
+a transfer in reverse order in memory and checks the drive still reassembles
+them correctly.
+
+### "What did you measure at this layer?"
+
+Protocol overhead, separately from device time. Moving the same 128 MiB of
+writes:
+
+| I/O size | commands | doorbells | doorbells per MiB | flash time |
+|---|---|---|---|---|
+| 4 KB | 32,768 | 33,289 | 260.1 | 17,161 ms |
+| 16 KB | 8,192 | 8,323 | 65.0 | 17,920 ms |
+| 64 KB | 2,048 | 2,081 | 16.3 | 17,920 ms |
+| 128 KB | 1,024 | 1,041 | 8.1 | 17,920 ms |
+
+Identical bytes every row. A doorbell is a register write across PCIe that
+moves no data, and small I/O costs 32 times as many of them per megabyte.
+Meanwhile flash time is flat, because the same pages get programmed either
+way.
+
+That is the useful conclusion: larger I/O buys you fewer commands, not faster
+flash. If a workload is slow and the device time is flat, the problem is
+above the device.
+
+### "Why does your controller bounds-check every DMA address?"
+
+Because a controller that writes outside the memory the host granted it is a
+security hole in real hardware — that is the class of bug IOMMUs exist to
+contain. The check is per chunk rather than per command, because a buffer can
+start inside the granted region and run off the end of it; there is a test
+for exactly that case.
+
+### "Why does Flush return success when you have no write cache?"
+
+Because the command's contract is already satisfied. Every write this drive
+acknowledges is already on flash, so there is genuinely nothing to push out.
+Returning an error would be actively harmful — a host that sees Flush fail
+concludes its data is lost and may take the filesystem offline. When I add a
+volatile write cache, that is where the drain goes.
+
+---
+
 ## Questions to be ready for, but not yet answerable
 
 Do not bluff these. "That's the next phase" is a fine answer.
 
-- How does the host actually submit a command over PCIe?
-- What are your p99 write latencies, and what causes the tail?
 - How much DRAM does your mapping table need, and how would you shrink it?
+- What are your p99 write latencies, and what causes the tail?
 - What happens if power is lost midway through a garbage-collection copy?

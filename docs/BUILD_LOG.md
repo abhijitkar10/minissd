@@ -4,6 +4,44 @@ What was built, when, and what it measured. Newest entry at the top.
 
 ---
 
+## 2026-08-23 — Phase 5: NVMe front end
+
+**Built:** `include/nvme.h`, `src/nvme.c` (~470 lines), `tests/test_nvme.c`
+(726 checks), `tools/demo_nvme.c`.
+
+**What it does:** submission and completion queue rings in host memory,
+doorbell registers, separate controller and host phase bits, PRP descriptor
+walking (single page, two pages, list, and chaining between list pages), and
+bounds-checked DMA against the memory block the host granted. Commands: Read,
+Write, Flush, Dataset Management (deallocate → TRIM), Identify for namespace
+and controller. Real NVMe status codes on failure.
+
+**Measured** — the same 128 MiB of writes at four I/O sizes:
+
+| I/O size | commands | doorbells | doorbells/MiB | flash time |
+|---|---|---|---|---|
+| 4 KB | 32,768 | 33,289 | 260.1 | 17,161 ms |
+| 16 KB | 8,192 | 8,323 | 65.0 | 17,920 ms |
+| 64 KB | 2,048 | 2,081 | 16.3 | 17,920 ms |
+| 128 KB | 1,024 | 1,041 | 8.1 | 17,920 ms |
+
+- 32× fewer doorbells per MiB at 128 KB I/O than at 4 KB, for identical bytes.
+- Flash time is flat across all four. Larger I/O buys fewer commands, not
+  faster flash.
+
+**Bug worth remembering:** the controller's phase bit and the host's expected
+phase were one variable. Everything passed until the completion ring wrapped
+for the first time — the eighth command on an eight-entry queue — and then
+every command appeared to hang. They are separate in hardware because the
+controller can be a lap ahead of the host. See `DESIGN_DECISIONS.md` #36.
+
+**Design decisions:** see `DESIGN_DECISIONS.md` entries 34–40.
+
+**Next:** phase 6 — workload generator, latency percentiles, and the
+demand-paged mapping cache (the memory win).
+
+---
+
 ## 2026-08-23 — Phase 4: wear levelling
 
 **Built:** `WL_NONE` / `WL_DYNAMIC` / `WL_STATIC` policies, `ftl_set_wl()`,

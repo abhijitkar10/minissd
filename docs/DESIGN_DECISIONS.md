@@ -456,3 +456,110 @@ collector a block that costs nothing to reclaim later. Reporting only the
 levelling cost would have made it look expensive when on this workload it is
 very nearly free — and reporting only the total would have hidden the
 mechanism entirely.
+
+---
+
+## Phase 5 — the NVMe front end
+
+### 34. Host memory is a real buffer, and DMA is modelled honestly
+
+**Decided:** the controller is handed a block of memory at startup, commands
+carry addresses into it, and the controller copies data in and out of it
+itself.
+
+**Alternatives:** pass a pointer to the data in the command and have the
+front end call the FTL with it.
+
+**Why:** passing a pointer would have skipped the entire interesting part.
+NVMe commands do not contain data, they contain addresses, and everything
+that follows from that — scatter/gather, PRP lists, transfer limits, and the
+requirement that a controller never touch memory outside what it was given —
+only exists because of it. Every address is bounds-checked per chunk, not per
+command, because a buffer can start inside the granted region and run off the
+end of it.
+
+### 35. The PRP page size is a controller field, not a constant
+
+**Decided:** `nvme_init` takes the page size; tests use 256 bytes.
+
+**Alternatives:** hard-code 4096.
+
+**Why:** it is genuinely host-programmable in real NVMe (CC.MPS), so this is
+faithful — and it is the only way the PRP list *chaining* path ever gets
+tested. A list page holds page_size/8 addresses, so at 4 KB it takes a
+multi-megabyte transfer to fill one and chain to the next. At 256 bytes a
+list fills after 32 entries and a few kilobytes of data reaches the chain.
+Code that is only reachable in production is code that is only debugged in
+production.
+
+### 36. The controller and the host keep separate phase bits
+
+**Decided:** `cq.phase` is what the controller writes; `cq.host_phase` is
+what the host currently treats as fresh. They flip on different events.
+
+**Alternatives:** one shared field, since the two are usually equal.
+
+**Why:** this was a real bug, and it is worth keeping the story. Sharing one
+field works perfectly until the completion ring wraps for the first time.
+Then the controller flips the bit on its own wrap, the host's next poll
+compares a freshly written entry against the *new* value, decides the entry
+is stale, and every command from that point on appears to hang. It passed
+every test until the eighth command on an eight-entry queue.
+
+The two sides are separate in hardware for exactly this reason: the
+controller can be a full lap ahead of the host, and each side has to know
+which lap it is on by itself.
+
+### 37. Read and Write share one function, and NLB stays zero-based
+
+**Decided:** one `do_read_write` with a direction flag, and the command field
+holds `nlb - 1` exactly as the specification says.
+
+**Alternatives:** two functions; or normalise the count on the way in so the
+rest of the code sees a plain length.
+
+**Why:** the two commands differ only in which way the data moves, so two
+functions would drift. Keeping the field zero-based keeps the code honest
+about what is really on the wire — a command asking for one block carries
+zero — and that off-by-one is the classic NVMe driver bug. Hiding it in a
+helper would mean the code no longer shows where the trap is. There is a test
+asserting the encoding.
+
+### 38. Flush succeeds even though nothing is cached
+
+**Decided:** return success immediately.
+
+**Alternatives:** return an error, since there is no write cache to flush.
+
+**Why:** every acknowledged write is already on flash, so the command's
+contract is already satisfied — there is genuinely nothing to do. Returning
+an error would be worse than wrong: a host that sees Flush fail concludes its
+data is lost and may abandon the filesystem. When a volatile write cache is
+added later, this is where it gets drained.
+
+### 39. Deallocate is wired straight to TRIM
+
+**Decided:** Dataset Management with the Deallocate bit walks its range
+descriptors and calls `ftl_trim` for each block.
+
+**Alternatives:** accept the command and ignore it, which is legal.
+
+**Why:** phase 3 measured what TRIM is worth — pages copied during collection
+fell from about 30,000 to 5,000 on the same workload. Accepting the command
+and doing nothing would have thrown that away at the last layer, and it is
+the layer an operating system actually talks to.
+
+### 40. The queues leave one slot empty
+
+**Decided:** `nvme_sq_next` refuses when advancing the tail would make it
+equal the head.
+
+**Alternatives:** track a count alongside the indices so all slots are
+usable.
+
+**Why:** with only a head and a tail, head equal to tail has to mean one
+thing, and "empty" is the more useful meaning. A count would work but adds a
+third piece of state that both sides would have to agree on — and in real
+hardware the two sides are separate devices communicating through registers,
+so the fewer shared variables the better. Losing one slot out of a queue that
+is typically 64 or 1024 deep costs nothing.
