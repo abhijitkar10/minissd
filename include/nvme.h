@@ -47,6 +47,7 @@
 #define MINISSD_NVME_H
 
 #include "ftl.h"
+#include "metrics.h"
 
 /* Fixed by the specification. */
 #define NVME_SQE_SIZE 64u
@@ -153,6 +154,13 @@ typedef struct {
     uint64_t lbas_read, lbas_written, lbas_deallocated;
     uint64_t dma_to_host, dma_from_host;    /* bytes moved by DMA */
     uint64_t prp_lists_walked;
+
+    /* Optional per-command latency recording. Each command's latency is the
+     * simulated flash time it consumed, which includes any garbage
+     * collection it happened to trigger — that is exactly where the tail
+     * comes from, so it must be charged to the command that paid it. */
+    latency_rec *lat_read;
+    latency_rec *lat_write;
 
     /* Doorbell writes. In hardware each of these is a write across PCIe to a
      * register in the controller's address space, and it is not free — which

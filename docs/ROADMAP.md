@@ -102,7 +102,7 @@ against 8.1 at 128 KB, with flash time flat across both.
 
 ---
 
-### Phase 6 — workloads, metrics, and the memory optimisation ⬜
+### Phase 6 — workloads, metrics, and the memory optimisation ✅
 
 A workload generator: sequential, uniform random, and Zipfian (a few hot
 addresses, many cold ones — closest to real life). A queue depth knob.
@@ -116,7 +116,17 @@ mapping cache** — hot entries in RAM, the rest stored on flash and faulted in
 on demand. Measure the hit rate and the DRAM saved, and be honest about the
 latency cost of a miss.
 
-**Ends with:** the numbers that fill the brackets in your resume bullets.
+**Ended with:** mapping DRAM cut 60× at a projected 1 TB (1024 MiB resident
+against 17.1 MiB paged), at a cost of 0.74–2.24 flash reads per operation and
+write amplification rising from 2.44 to 3.07. Latency percentiles show the
+collector tail plainly: write p50 500 µs against p99 25–47 ms.
+
+The live-page marks also went from a byte to a bit per page — 256 MB to
+32 MB at 1 TB — which makes the DRAM claim survive scrutiny.
+
+Known weakness: map compaction is not amortised, so one unlucky command pays
+about 300 ms. That is the largest tail in the system and the first thing to
+fix after phase 7.
 
 ---
 

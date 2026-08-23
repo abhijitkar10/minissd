@@ -50,10 +50,17 @@
  * there when that phase arrives. */
 #define FTL_OOB_MAGIC  0x4453534Du   /* "MSSD" little-endian */
 
+/* What a physical page holds. Once the mapping table itself lives on flash
+ * (phase 6), a page can be either user data or a slice of that table, and
+ * anything walking the flash has to be able to tell them apart. */
+#define FTL_PAGE_DATA  0u
+#define FTL_PAGE_MAP   1u
+
 typedef struct {
     uint32_t magic;
-    uint32_t lpn;
-    uint64_t seq;
+    uint32_t id;     /* data: the logical page number. map: the map index. */
+    uint32_t seq;    /* write order. 32 bits is 4 billion page writes. */
+    uint32_t kind;   /* FTL_PAGE_DATA or FTL_PAGE_MAP */
 } ftl_oob;
 
 /* How garbage collection chooses which block to sacrifice.
@@ -103,6 +110,30 @@ typedef enum {
     GC_RANDOM
 } ftl_gc_policy;
 
+/* Where the mapping table lives.
+ *
+ * The table is 4 bytes per logical page. That is fine at these sizes and
+ * ruinous at real ones: a 1 TB drive with 4 KB pages has 256 million logical
+ * pages, so a fully resident table needs a gigabyte of controller DRAM. No
+ * SSD controller has that.
+ *
+ *   MAP_FULL    the whole table in RAM. Fastest, and what phases 2 to 5
+ *               used. Kept as the baseline to measure against.
+ *   MAP_CACHED  the table lives on the flash itself, cut into map pages of
+ *               page_size/4 entries each. RAM holds a small directory
+ *               saying where each map page currently is, plus a bounded
+ *               cache of the map pages themselves. A lookup that misses the
+ *               cache costs a flash read; evicting a modified map page
+ *               costs a flash write.
+ *
+ * This is the shape real firmware uses. The interesting number is not that
+ * it saves memory - obviously it does - but what the misses cost.
+ */
+typedef enum {
+    MAP_FULL = 0,
+    MAP_CACHED
+} ftl_map_mode;
+
 typedef enum {
     FTL_OK = 0,
     FTL_ERR_BOUNDS,     /* logical page number past the drive's capacity */
@@ -123,9 +154,14 @@ typedef struct {
     uint32_t *l2p;
 
     /* Reverse bookkeeping, needed to decide what is safe to erase later.
-     * page_live[ppa] is 1 while some LPN still points at that page.
-     * block_live[blk] is how many of that block's pages are still live. */
-    uint8_t  *page_live;
+     * One bit per physical page says whether something still points at it,
+     * and a count per block says how many of those bits are set.
+     *
+     * A bit rather than a byte because this array scales with the size of
+     * the drive: at 4 KB pages a byte each would cost 256 MB of controller
+     * DRAM per terabyte, and a bit costs 32 MB. Use ftl_page_is_live() and
+     * do not touch the words directly. */
+    uint32_t *page_live;
     uint32_t *block_live;
 
     /* Free blocks, as a stack. Phase 4 replaces the pick policy.
@@ -168,6 +204,43 @@ typedef struct {
     uint64_t  gc_fallbacks;       /* times a policy picked a fully-live block */
     uint8_t  *gc_buf;             /* one page of scratch, for moving data */
 
+    /* ---- the mapping table --------------------------------------------
+     *
+     * In MAP_FULL, l2p holds everything and the rest of this is unused.
+     *
+     * In MAP_CACHED, l2p is NULL. The table is stored on flash in map pages.
+     * map_ppa is the directory: one entry per map page saying which physical
+     * page currently holds it. The map region is a pair of block ranges used
+     * as a log: writes append to the active half, and when it fills, every
+     * live map page is copied into the other half and the active half flips.
+     * A log needs somewhere to compact into, and two halves is the least
+     * bookkeeping that guarantees it.
+     */
+    ftl_map_mode map_mode;
+    uint32_t  entries_per_map;    /* page_size / 4 */
+    uint32_t  num_map_pages;
+    uint32_t *map_ppa;            /* the directory: map page -> physical page */
+
+    uint32_t *map_blocks;         /* both halves, back to back */
+    uint32_t  map_half_blocks;
+    uint8_t   map_active_half;
+    uint32_t  map_wp_block;       /* write pointer within the active half */
+    uint32_t  map_wp_page;
+    uint8_t  *block_reserved;     /* 1 for blocks belonging to the map region */
+    uint8_t  *map_scratch;        /* one page, for compaction and checking */
+
+    /* The cache of resident map pages. */
+    uint32_t  cmt_slots;
+    uint32_t *cmt_mpn;            /* which map page each slot holds */
+    uint32_t *cmt_entries;        /* slots * entries_per_map mappings */
+    uint8_t  *cmt_dirty;
+    uint64_t *cmt_used;           /* last-used stamp, for LRU */
+    uint64_t  cmt_clock;
+
+    uint64_t  map_hits, map_misses;
+    uint64_t  map_reads, map_writes;   /* flash operations on map pages */
+    uint64_t  map_evictions, map_compactions;
+
     /* Wear levelling. */
     ftl_wl_policy wl_policy;
     uint32_t  wl_threshold;       /* erase-count gap that triggers a migration */
@@ -204,6 +277,31 @@ ftl_status ftl_set_gc(ftl_dev *ftl, ftl_gc_policy policy, uint32_t trigger);
  * no reason; too large and blocks are already dying before anything happens.
  * The default is 16. */
 ftl_status ftl_set_wl(ftl_dev *ftl, ftl_wl_policy policy, uint32_t threshold);
+
+/* Move the mapping table onto the flash, keeping cache_pages of it in RAM.
+ *
+ * Must be called immediately after ftl_init, before anything is written: it
+ * takes blocks for the map region out of the free pool, and it cannot move
+ * a table that already has entries in it.
+ *
+ * The blocks it takes come out of the over-provisioned share, not out of the
+ * advertised capacity, which is what a real drive does and which means the
+ * cost shows up as slightly worse garbage collection rather than a smaller
+ * drive. */
+ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages);
+
+/* Write every modified map page back to flash. A clean shutdown does this;
+ * phase 7 is about what happens when there is no clean shutdown. */
+ftl_status ftl_flush_map(ftl_dev *ftl);
+
+/* Controller DRAM this configuration needs, in bytes, and where it goes.
+ * Any of the out pointers may be NULL. */
+uint64_t ftl_dram_bytes(const ftl_dev *ftl, uint64_t *out_mapping,
+                        uint64_t *out_livemap, uint64_t *out_other);
+
+/* Share of mapping lookups served from RAM. Returns 1.0 for MAP_FULL, which
+ * is true: the whole table is resident. */
+double ftl_map_hit_rate(const ftl_dev *ftl);
 
 /* Erase counts across the whole chip, bad blocks included. Returns the
  * spread (max - min); min and max may be NULL. This is the number wear
@@ -252,6 +350,15 @@ double ftl_utilisation(const ftl_dev *ftl);
  * Tests call this after every phase of work; it is the cheapest way to catch
  * a mapping bug at the moment it happens rather than three operations later. */
 int ftl_check(const ftl_dev *ftl, FILE *out);
+
+/* Where does this logical page currently live? Returns FTL_PPA_NONE if it
+ * has never been written. Works in either mapping mode and, in the cached
+ * one, deliberately does not disturb the cache or the hit-rate counters —
+ * it is for tests and for inspection, not for the data path. */
+uint32_t ftl_lookup(const ftl_dev *ftl, uint32_t lpn);
+
+/* Is this physical page still somebody's current copy? */
+int ftl_page_is_live(const ftl_dev *ftl, uint32_t ppa);
 
 const char *ftl_gc_policy_name(ftl_gc_policy p);
 const char *ftl_wl_policy_name(ftl_wl_policy p);

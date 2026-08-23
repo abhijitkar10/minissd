@@ -563,3 +563,138 @@ third piece of state that both sides would have to agree on — and in real
 hardware the two sides are separate devices communicating through registers,
 so the fewer shared variables the better. Losing one slot out of a queue that
 is typically 64 or 1024 deep costs nothing.
+
+---
+
+## Phase 6 — the mapping cache and latency
+
+### 41. Both mapping modes stay in the code
+
+**Decided:** `MAP_FULL` keeps the whole table in RAM, `MAP_CACHED` pages it
+off flash, and both are selectable at runtime.
+
+**Alternatives:** replace the resident table once the cached one works.
+
+**Why:** the same reason phase 3 kept a way to switch collection off. Without
+the resident mode there is no baseline, and "the cache saves memory" becomes
+an assertion instead of a measurement. It also gives the strongest possible
+correctness test: run an identical workload in both modes and check that the
+host cannot tell them apart.
+
+### 42. The free table is actually released, not just bypassed
+
+**Decided:** `ftl_set_map` calls `free(ftl->l2p)` and sets it to NULL.
+
+**Alternatives:** leave the array allocated and stop using it.
+
+**Why:** anything else would make the memory claim a lie. If the array is
+still there, the DRAM has not been saved; it has been hidden. Setting the
+pointer to NULL also means any code path that still reached for it directly
+would crash immediately rather than silently reading a stale table — which is
+how the remaining direct accesses got found.
+
+### 43. The map region is separate from the data area
+
+**Decided:** map pages live in their own reserved blocks, which the data
+collector never sees.
+
+**Alternatives:** write map pages into the same blocks as data and teach
+garbage collection to recognise and relocate them.
+
+**Why:** mixing them means collection has to consult the mapping table to
+decide whether a page is live, while the mapping table is the thing that may
+need faulting in — and faulting it in can require a write, which can require
+collection. The recursion is real and it is exactly the kind of bug that only
+appears under memory pressure in the field. Separating them removes the cycle
+entirely, and it is what real controllers do.
+
+The cost is honest and visible: the map region's blocks come out of the
+over-provisioned pool, so the collector has less room and write amplification
+rises from 2.44 to 3.07 in the measurement. Better a cost you can see in a
+column than a deadlock you cannot reproduce.
+
+### 44. The map region is a two-half log
+
+**Decided:** the reserved blocks are split into halves. Writes append to the
+active half; when it fills, every live map page is copied into the other half
+and the halves swap.
+
+**Alternatives:** one log with in-place compaction, or a full garbage
+collector for the map area.
+
+**Why:** flash cannot overwrite, so a log needs somewhere to compact *into*,
+and a second half is the least bookkeeping that guarantees the destination is
+always available and always erasable without risking the source. A general
+collector for the map area would work but would be a second copy of code that
+already exists for data, with its own bugs.
+
+The weakness shows up in the numbers: a compaction copies the whole live
+table at once, and the command that triggers it pays about 300 ms. That is
+the worst tail in the system. Real firmware spreads the work across many
+commands, and doing so is the obvious next change.
+
+### 45. Sizing the map region at four times the table
+
+**Decided:** each half holds four times as many pages as the table needs.
+
+**Alternatives:** size it exactly, or make it a tunable.
+
+**Why:** each half must hold every live map page or compaction could not
+finish, so the minimum is one times. Four leaves room to append between
+compactions, which is what keeps them rare — at one times, every write would
+trigger one. It is a picked number, not a swept one, and it should be
+described that way.
+
+### 46. Reading the table for a consistency check must not disturb it
+
+**Decided:** `l2p_peek` reads a mapping from the cache if resident and
+straight off the flash otherwise, without touching the LRU stamps or the hit
+counters. `ftl_check` and `ftl_lookup` use it.
+
+**Alternatives:** let the check use the normal lookup path.
+
+**Why:** the check walks every logical page. Through the normal path that
+would evict the entire cache and add hundreds of thousands of misses to the
+counters, so the hit rate reported after a check would be meaningless — and
+the check is called constantly by the tests. A measurement tool that changes
+what it measures is worse than no tool.
+
+### 47. Latency is recorded per command, with the trigger charged to it
+
+**Decided:** the NVMe layer times each command by the flash time it consumed,
+including any collection or map write-back that command happened to set off.
+
+**Alternatives:** charge collection separately as background work.
+
+**Why:** because that is what the host experiences. The unlucky write that
+arrives when the free pool is empty genuinely waits for the whole collection,
+and pretending otherwise would erase the tail — which is the only interesting
+part. It is the difference between a p50 of 500 µs and a p99 of 47 ms, and no
+average shows it.
+
+### 48. Percentiles use nearest-rank, with every sample kept
+
+**Decided:** store all samples, sort on demand, and report the value at the
+nearest rank with no interpolation.
+
+**Alternatives:** a bucketed histogram, or reservoir sampling.
+
+**Why:** a histogram trades accuracy for memory, and there is no memory
+pressure here — a few hundred thousand 4-byte samples is nothing on a laptop.
+Nearest-rank means every number reported is a latency that actually happened,
+rather than an average of two that did. The recorder still tracks the mean,
+minimum and maximum over *all* samples offered, so an undersized buffer
+degrades the percentiles without silently corrupting the rest.
+
+### 49. The live-page marks became a bitmap
+
+**Decided:** one bit per physical page instead of one byte.
+
+**Alternatives:** leave it as bytes; it was not the bottleneck.
+
+**Why:** it scales with the drive, so at 1 TB the byte version would have
+cost 256 MB — more than the mapping cache the whole phase is about saving.
+Claiming a 60× reduction in mapping DRAM while quietly holding a quarter of a
+gigabyte of validity flags would not survive an interview. The bitmap costs
+about twenty lines and is now honestly reported in the DRAM accounting as the
+largest structure left.

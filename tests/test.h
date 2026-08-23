@@ -57,6 +57,19 @@ static const char *current_case = "(none)";
         }                                                                   \
     } while (0)
 
+/* Walk every structure and confirm they still agree with each other. */
+#define CHECK_CONSISTENT_MAP(f)                                             \
+    do {                                                                    \
+        int v_ = ftl_check((f), stdout);                                    \
+        tests_run++;                                                        \
+        if (v_ != 0) {                                                      \
+            tests_failed++;                                                 \
+            printf("   FAIL  %s:%d  in %s\n"                                \
+                   "         ftl_check found %d inconsistencies\n",         \
+                   __FILE__, __LINE__, current_case, v_);                   \
+        }                                                                   \
+    } while (0)
+
 #define TEST_REPORT()                                                       \
     do {                                                                    \
         printf("\n%s: %d checks, %d failed\n",                              \

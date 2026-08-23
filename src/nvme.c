@@ -442,7 +442,16 @@ uint32_t nvme_process(nvme_ctrl *ctrl, uint32_t max_cmds)
         nvme_sqe cmd = ctrl->sq.entries[ctrl->sq.head];
         ctrl->sq.head = ring_next(ctrl->sq.head, ctrl->sq.depth);
 
+        uint64_t busy_before = ctrl->ftl->nand->stat_busy_us;
         uint16_t sc = execute_one(ctrl, &cmd);
+        uint64_t spent = ctrl->ftl->nand->stat_busy_us - busy_before;
+
+        if (sc == NVME_SC_SUCCESS) {
+            if (cmd.opcode == NVME_CMD_READ && ctrl->lat_read != NULL)
+                lat_add(ctrl->lat_read, (uint32_t)spent);
+            else if (cmd.opcode == NVME_CMD_WRITE && ctrl->lat_write != NULL)
+                lat_add(ctrl->lat_write, (uint32_t)spent);
+        }
         if (sc != NVME_SC_SUCCESS)
             ctrl->cmd_errors++;
 

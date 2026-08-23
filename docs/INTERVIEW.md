@@ -19,7 +19,7 @@ the code print.** Run `make test`, look at the output, then talk.
 > policy and watch write amplification move.
 
 *(Two of the three layers are built. Say what is done, not what is planned —
-"I'm on phase 6 of 7, the mapping cache" is a perfectly good answer, and it
+"I'm on phase 7, power-loss recovery" is a perfectly good answer, and it
 invites the follow-up you actually want.)*
 
 ---
@@ -490,10 +490,118 @@ volatile write cache, that is where the drain goes.
 
 ---
 
+## Phase 6 questions
+
+### "How much DRAM does your mapping table need?"
+
+Four bytes per logical page, which does not scale. A 1 TB drive with 4 KB
+pages has 256 million logical pages, so a fully resident table is a gigabyte
+of controller DRAM. Controllers have tens of megabytes.
+
+So I moved the table onto the flash. It is cut into map pages of 1024 entries
+each; RAM holds a directory saying where each map page currently lives, plus
+a bounded LRU cache of the pages themselves. For 1 TB that is 1 MiB of
+directory plus 16 MiB of cache — **17 MiB against 1 GB, a 60× reduction.**
+
+### "What does that cost?"
+
+Three things, and I measured all three.
+
+A lookup that misses the cache costs a flash read. Evicting a *modified* map
+page costs a flash write — so a read can cause a write, which is the part
+people do not expect.
+
+The map region takes its blocks out of the over-provisioned pool, so the
+collector has less room to work with. Write amplification went from 2.44 to
+3.07 in my measurement. That is not a rounding error and I would not hide it.
+
+And the latency shape changes. A read is 50 µs if the mapping is cached,
+100 µs if it has to be fetched, and 600 µs if fetching it first forced a
+modified map page out to flash.
+
+### "Your hit rate is 82% with a cache holding 1% of the table. That seems
+too good."
+
+It is, and it is worth knowing why before quoting it. A single host write
+touches the same map page three times — read the old mapping, clear it, write
+the new one — so two of those three are hits no matter how small the cache
+is. The hit rate has a floor of about 67% built into it.
+
+The number I would actually quote is map flash reads per host operation,
+which has no such artefact: 2.24 at a 4-page cache, falling to 0.74 at 256
+pages. That falls steadily and means exactly what it says.
+
+### "How do you know the cache did not change what the drive stores?"
+
+I run the identical workload — same drive, same seed, same address stream —
+once with the table resident and once with it paged, then fingerprint
+everything the host can see: for every logical page, whether it is mapped
+and, if so, its contents. The two fingerprints must match exactly.
+
+Deliberately *not* the physical addresses. Those legitimately differ, because
+the map region takes blocks from the spare pool and the collector therefore
+makes different choices. What must not differ is the data.
+
+### "Why is the mapping table stored separately from the data?"
+
+To break a cycle. If map pages lived in the data blocks, garbage collection
+would have to consult the mapping table to decide whether a page is live —
+but the mapping table is the thing that might need faulting in, and faulting
+it in can require an eviction, which is a write, which can require
+collection. That recursion only shows up under memory pressure, which is
+exactly when you cannot reproduce it.
+
+Separating them removes the cycle completely, and it is what real controllers
+do. The price is the spare capacity the map region eats, which shows up in
+the write amplification column.
+
+### "What is the worst latency in your system, and why?"
+
+About 300 milliseconds, and it is map compaction. The map region is a log in
+two halves; when the active half fills, every live map page is copied into
+the other half. One unlucky command pays for the whole thing.
+
+That is the most obvious remaining weakness. Real firmware spreads compaction
+across many commands so no single one absorbs it, and doing that is the next
+change I would make.
+
+### "Talk me through your write latency distribution."
+
+p50 is 500 µs, which is one page program — the command did exactly what it
+was asked and nothing else. p99 is between 25 and 47 ms depending on
+configuration. That is the garbage collector: the command that arrives when
+the free pool is empty waits for a whole block to be reclaimed, which means
+copying dozens of live pages first.
+
+I charge that time to the command that triggered it rather than accounting
+for it as background work, because that is what the host actually
+experiences. It is also why I report percentiles instead of a mean — the mean
+of that distribution is around 700 µs and tells you nothing about the 47 ms.
+
+### "Why nearest-rank percentiles instead of a histogram?"
+
+There is no memory pressure in a simulator, so I keep every sample and sort
+on demand. Nearest-rank means every number I report is a latency that
+actually happened, rather than an interpolation between two that did. A
+histogram would be the right call on a real controller, where you cannot
+store a million samples.
+
+### "What is the biggest thing left in your RAM?"
+
+The live-page bitmap — one bit per physical page saying whether anything
+still points at it. At 1 TB that is 36 MiB, which is now larger than the
+mapping cache. I converted it from a byte per page to a bit specifically
+because claiming a 60× reduction in mapping DRAM while quietly holding 256 MB
+of validity flags would not have survived this question.
+
+Paging it is the same exercise as the mapping table, and it is the next thing
+I would do.
+
+---
+
 ## Questions to be ready for, but not yet answerable
 
 Do not bluff these. "That's the next phase" is a fine answer.
 
-- How much DRAM does your mapping table need, and how would you shrink it?
-- What are your p99 write latencies, and what causes the tail?
 - What happens if power is lost midway through a garbage-collection copy?
+- How long does the drive take to come back after an unclean shutdown?

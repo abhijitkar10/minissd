@@ -15,6 +15,35 @@
 _Static_assert(sizeof(ftl_oob) == NAND_OOB_SIZE,
                "ftl_oob must exactly fill the page's spare area");
 
+/* ---- the live-page bitmap ---------------------------------------------- */
+
+static uint32_t live_words(uint64_t pages)
+{
+    return (uint32_t)((pages + 31u) / 32u);
+}
+
+static int page_live_get(const ftl_dev *f, uint32_t ppa)
+{
+    return (int)((f->page_live[ppa >> 5] >> (ppa & 31u)) & 1u);
+}
+
+static void page_live_set(ftl_dev *f, uint32_t ppa, int live)
+{
+    uint32_t mask = 1u << (ppa & 31u);
+    if (live)
+        f->page_live[ppa >> 5] |= mask;
+    else
+        f->page_live[ppa >> 5] &= ~mask;
+}
+
+int ftl_page_is_live(const ftl_dev *ftl, uint32_t ppa)
+{
+    if (ftl == NULL || ftl->page_live == NULL ||
+        ppa >= ftl->num_physical_pages)
+        return 0;
+    return page_live_get(ftl, ppa);
+}
+
 /* ---- address arithmetic ------------------------------------------------ */
 
 static uint32_t ppa_of(const ftl_dev *f, uint32_t blk, uint32_t page)
@@ -30,6 +59,228 @@ static uint32_t ppa_block(const ftl_dev *f, uint32_t ppa)
 static uint32_t ppa_page(const ftl_dev *f, uint32_t ppa)
 {
     return ppa % f->nand->pages_per_block;
+}
+
+
+/* ---- the mapping table -------------------------------------------------
+ *
+ * Everything below this point talks to the mapping table through l2p_get and
+ * l2p_set. In MAP_FULL they are array accesses. In MAP_CACHED they may fault
+ * a map page in from flash, and evicting a modified one writes a page back.
+ * Keeping the two modes behind one pair of functions is what makes the
+ * comparison between them fair.
+ */
+
+static uint32_t map_page_of(const ftl_dev *f, uint32_t lpn)
+{
+    return lpn / f->entries_per_map;
+}
+
+static uint32_t *cmt_slot_entries(ftl_dev *f, uint32_t slot)
+{
+    return f->cmt_entries + (size_t)slot * f->entries_per_map;
+}
+
+/* Append one map page to the map region's log. */
+static ftl_status map_page_write(ftl_dev *f, uint32_t mpn, const uint32_t *src);
+
+/* Copy every live map page into the inactive half and switch to it. The log
+ * has run out of room; this is the only way to get more. */
+static ftl_status map_compact(ftl_dev *f)
+{
+    uint8_t other = f->map_active_half ^ 1u;
+
+    /* Erase the destination first. The source half is untouched, so nothing
+     * is at risk while this happens. */
+    for (uint32_t i = 0; i < f->map_half_blocks; i++) {
+        uint32_t blk = f->map_blocks[(size_t)other * f->map_half_blocks + i];
+        if (nand_next_page(f->nand, blk) != 0) {
+            nand_status ns = nand_erase(f->nand, blk);
+            if (ns != NAND_OK && ns != NAND_ERR_WORN_OUT)
+                return FTL_ERR_FLASH;
+        }
+    }
+
+    f->map_active_half = other;
+    f->map_wp_block = 0;
+    f->map_wp_page  = 0;
+    f->map_compactions++;
+
+    for (uint32_t mpn = 0; mpn < f->num_map_pages; mpn++) {
+        /* A slot held in cache and modified is newer than anything on flash,
+         * so it is the copy that must be written. */
+        int written = 0;
+        for (uint32_t s = 0; s < f->cmt_slots; s++) {
+            if (f->cmt_mpn[s] == mpn && f->cmt_dirty[s]) {
+                ftl_status st = map_page_write(f, mpn, cmt_slot_entries(f, s));
+                if (st != FTL_OK)
+                    return st;
+                f->cmt_dirty[s] = 0;
+                written = 1;
+                break;
+            }
+        }
+        if (written || f->map_ppa[mpn] == FTL_PPA_NONE)
+            continue;
+
+        uint32_t ppa = f->map_ppa[mpn];
+        if (nand_read(f->nand, ppa_block(f, ppa), ppa_page(f, ppa),
+                      f->map_scratch, NULL) != NAND_OK)
+            return FTL_ERR_FLASH;
+        f->map_reads++;
+        ftl_status st = map_page_write(f, mpn, (const uint32_t *)(void *)
+                                       f->map_scratch);
+        if (st != FTL_OK)
+            return st;
+    }
+    return FTL_OK;
+}
+
+static ftl_status map_page_write(ftl_dev *f, uint32_t mpn, const uint32_t *src)
+{
+    if (f->map_wp_block >= f->map_half_blocks) {
+        /* Only reachable from a normal write; compaction resets the pointer
+         * before it starts, so it can never recurse into here. */
+        ftl_status st = map_compact(f);
+        if (st != FTL_OK)
+            return st;
+    }
+
+    uint32_t blk = f->map_blocks[(size_t)f->map_active_half *
+                                 f->map_half_blocks + f->map_wp_block];
+
+    if (f->map_wp_page == 0 && nand_next_page(f->nand, blk) != 0) {
+        nand_status ns = nand_erase(f->nand, blk);
+        if (ns != NAND_OK && ns != NAND_ERR_WORN_OUT)
+            return FTL_ERR_FLASH;
+    }
+
+    ftl_oob oob = {
+        .magic = FTL_OOB_MAGIC,
+        .id    = mpn,
+        .seq   = (uint32_t)(f->seq + 1),
+        .kind  = FTL_PAGE_MAP
+    };
+    if (nand_program(f->nand, blk, f->map_wp_page, src, &oob) != NAND_OK)
+        return FTL_ERR_FLASH;
+
+    f->map_ppa[mpn] = ppa_of(f, blk, f->map_wp_page);
+    f->seq++;
+    f->map_writes++;
+
+    f->map_wp_page++;
+    if (f->map_wp_page >= f->nand->pages_per_block) {
+        f->map_wp_page = 0;
+        f->map_wp_block++;
+    }
+    return FTL_OK;
+}
+
+/* Find mpn in the cache, faulting it in and evicting somebody if needed. */
+static uint32_t *cmt_fetch(ftl_dev *f, uint32_t mpn)
+{
+    for (uint32_t s = 0; s < f->cmt_slots; s++) {
+        if (f->cmt_mpn[s] == mpn) {
+            f->cmt_used[s] = ++f->cmt_clock;
+            f->map_hits++;
+            return cmt_slot_entries(f, s);
+        }
+    }
+    f->map_misses++;
+
+    /* Pick a victim: an empty slot if there is one, otherwise the slot used
+     * longest ago. */
+    uint32_t victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t s = 0; s < f->cmt_slots; s++) {
+        if (f->cmt_mpn[s] == FTL_PPA_NONE) { victim = s; oldest = 0; break; }
+        if (f->cmt_used[s] < oldest) { oldest = f->cmt_used[s]; victim = s; }
+    }
+
+    if (f->cmt_mpn[victim] != FTL_PPA_NONE && f->cmt_dirty[victim]) {
+        /* The evicted page has changes nobody else has. This is the write a
+         * read can cause, and it is the part of the design that surprises
+         * people. */
+        if (map_page_write(f, f->cmt_mpn[victim],
+                           cmt_slot_entries(f, victim)) != FTL_OK)
+            return NULL;
+        f->map_evictions++;
+    }
+
+    uint32_t *dst = cmt_slot_entries(f, victim);
+    if (f->map_ppa[mpn] == FTL_PPA_NONE) {
+        /* This slice of the table has never been written, so every logical
+         * page in it is unmapped. */
+        for (uint32_t i = 0; i < f->entries_per_map; i++)
+            dst[i] = FTL_PPA_NONE;
+    } else {
+        uint32_t ppa = f->map_ppa[mpn];
+        if (nand_read(f->nand, ppa_block(f, ppa), ppa_page(f, ppa),
+                      dst, NULL) != NAND_OK)
+            return NULL;
+        f->map_reads++;
+    }
+
+    f->cmt_mpn[victim]   = mpn;
+    f->cmt_dirty[victim] = 0;
+    f->cmt_used[victim]  = ++f->cmt_clock;
+    return dst;
+}
+
+static uint32_t l2p_get(ftl_dev *f, uint32_t lpn)
+{
+    if (f->map_mode == MAP_FULL)
+        return f->l2p[lpn];
+
+    uint32_t *page = cmt_fetch(f, map_page_of(f, lpn));
+    if (page == NULL)
+        return FTL_PPA_NONE;
+    return page[lpn % f->entries_per_map];
+}
+
+static void l2p_set(ftl_dev *f, uint32_t lpn, uint32_t ppa)
+{
+    if (f->map_mode == MAP_FULL) {
+        f->l2p[lpn] = ppa;
+        return;
+    }
+
+    uint32_t mpn = map_page_of(f, lpn);
+    uint32_t *page = cmt_fetch(f, mpn);
+    if (page == NULL)
+        return;
+    page[lpn % f->entries_per_map] = ppa;
+
+    for (uint32_t s = 0; s < f->cmt_slots; s++)
+        if (f->cmt_mpn[s] == mpn) { f->cmt_dirty[s] = 1; break; }
+}
+
+/* Read a mapping without disturbing the cache or the counters. Only the
+ * consistency check uses this: walking the whole table through the normal
+ * path would evict everything and make the hit rate meaningless. */
+static uint32_t l2p_peek(const ftl_dev *f, uint32_t lpn)
+{
+    if (f->map_mode == MAP_FULL)
+        return f->l2p[lpn];
+
+    uint32_t mpn = map_page_of(f, lpn);
+    for (uint32_t s = 0; s < f->cmt_slots; s++)
+        if (f->cmt_mpn[s] == mpn)
+            return f->cmt_entries[(size_t)s * f->entries_per_map +
+                                  lpn % f->entries_per_map];
+
+    if (f->map_ppa[mpn] == FTL_PPA_NONE)
+        return FTL_PPA_NONE;
+
+    uint32_t ppa = f->map_ppa[mpn];
+    nand_dev *nd = f->nand;
+    if (nand_read(nd, ppa / nd->pages_per_block, ppa % nd->pages_per_block,
+                  f->map_scratch, NULL) != NAND_OK)
+        return FTL_PPA_NONE;
+    uint32_t out;
+    memcpy(&out, f->map_scratch + (lpn % f->entries_per_map) * sizeof(uint32_t),
+           sizeof out);
+    return out;
 }
 
 /* ---- setup and teardown ------------------------------------------------ */
@@ -62,17 +313,18 @@ ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent)
     ftl->num_physical_pages = (uint32_t)physical_pages;
 
     ftl->l2p          = malloc((size_t)logical_pages * sizeof(uint32_t));
-    ftl->page_live    = calloc((size_t)physical_pages, sizeof(uint8_t));
+    ftl->page_live    = calloc(live_words(physical_pages), sizeof(uint32_t));
     ftl->block_live   = calloc(nand->num_blocks, sizeof(uint32_t));
     ftl->free_blocks  = malloc((size_t)nand->num_blocks * sizeof(uint32_t));
     ftl->block_free   = calloc(nand->num_blocks, sizeof(uint8_t));
+    ftl->block_reserved = calloc(nand->num_blocks, sizeof(uint8_t));
     ftl->block_opened = calloc(nand->num_blocks, sizeof(uint64_t));
     ftl->gc_buf       = malloc(nand->page_size);
 
     if (ftl->l2p == NULL || ftl->page_live == NULL ||
         ftl->block_live == NULL || ftl->free_blocks == NULL ||
         ftl->block_free == NULL || ftl->block_opened == NULL ||
-        ftl->gc_buf == NULL) {
+        ftl->block_reserved == NULL || ftl->gc_buf == NULL) {
         ftl_free(ftl);
         return FTL_ERR_NOMEM;
     }
@@ -103,6 +355,9 @@ ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent)
 
     ftl->wl_policy    = WL_NONE;
     ftl->wl_threshold = 16;
+
+    ftl->map_mode        = MAP_FULL;
+    ftl->entries_per_map = nand->page_size / (uint32_t)sizeof(uint32_t);
     return FTL_OK;
 }
 
@@ -137,9 +392,170 @@ void ftl_free(ftl_dev *ftl)
     free(ftl->block_live);
     free(ftl->free_blocks);
     free(ftl->block_free);
+    free(ftl->block_reserved);
     free(ftl->block_opened);
     free(ftl->gc_buf);
+    free(ftl->map_ppa);
+    free(ftl->map_blocks);
+    free(ftl->map_scratch);
+    free(ftl->cmt_mpn);
+    free(ftl->cmt_entries);
+    free(ftl->cmt_dirty);
+    free(ftl->cmt_used);
     memset(ftl, 0, sizeof(*ftl));
+}
+
+
+uint32_t ftl_lookup(const ftl_dev *ftl, uint32_t lpn)
+{
+    if (ftl == NULL || ftl->nand == NULL || lpn >= ftl->num_logical_pages)
+        return FTL_PPA_NONE;
+    return l2p_peek(ftl, lpn);
+}
+
+ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages)
+{
+    if (ftl == NULL || ftl->nand == NULL)
+        return FTL_ERR_BOUNDS;
+    if (mode == MAP_FULL)
+        return (ftl->map_mode == MAP_FULL) ? FTL_OK : FTL_ERR_BOUNDS;
+    if (ftl->map_mode == MAP_CACHED || ftl->host_writes > 0 || cache_pages < 1)
+        return FTL_ERR_BOUNDS;
+
+    uint32_t ppb = ftl->nand->pages_per_block;
+    ftl->entries_per_map = ftl->nand->page_size / (uint32_t)sizeof(uint32_t);
+    ftl->num_map_pages =
+        (ftl->num_logical_pages + ftl->entries_per_map - 1u) /
+        ftl->entries_per_map;
+    if (ftl->num_map_pages == 0)
+        ftl->num_map_pages = 1;
+    if (cache_pages > ftl->num_map_pages)
+        cache_pages = ftl->num_map_pages;
+
+    /* Each half of the log must be able to hold every live map page with
+     * room left to append, or compaction would be triggered by compaction.
+     * Four times over is generous and keeps compactions rare. */
+    uint64_t pages_per_half = (uint64_t)ftl->num_map_pages * 4u;
+    uint32_t half = (uint32_t)((pages_per_half + ppb - 1u) / ppb);
+    if (half < 1) half = 1;
+    uint32_t need = half * 2u;
+
+    /* The map region comes out of the spare blocks, not the advertised
+     * capacity. Leave the collector enough room to still work. */
+    if (need + ftl->gc_trigger + 2u >= ftl->free_count)
+        return FTL_ERR_BOUNDS;
+
+    ftl->map_blocks   = malloc((size_t)need * sizeof(uint32_t));
+    ftl->map_ppa      = malloc((size_t)ftl->num_map_pages * sizeof(uint32_t));
+    ftl->map_scratch  = malloc(ftl->nand->page_size);
+    ftl->cmt_mpn      = malloc((size_t)cache_pages * sizeof(uint32_t));
+    ftl->cmt_entries  = malloc((size_t)cache_pages * ftl->entries_per_map *
+                               sizeof(uint32_t));
+    ftl->cmt_dirty    = calloc(cache_pages, sizeof(uint8_t));
+    ftl->cmt_used     = calloc(cache_pages, sizeof(uint64_t));
+    if (ftl->map_blocks == NULL || ftl->map_ppa == NULL ||
+        ftl->map_scratch == NULL || ftl->cmt_mpn == NULL ||
+        ftl->cmt_entries == NULL || ftl->cmt_dirty == NULL ||
+        ftl->cmt_used == NULL)
+        return FTL_ERR_NOMEM;
+
+    /* Take the blocks off the free list. Swap-remove, as everywhere else. */
+    for (uint32_t i = 0; i < need; i++) {
+        uint32_t blk = ftl->free_blocks[ftl->free_count - 1u];
+        ftl->free_count--;
+        ftl->block_free[blk] = 0;
+        ftl->block_reserved[blk] = 1;
+        ftl->map_blocks[i] = blk;
+    }
+
+    for (uint32_t i = 0; i < ftl->num_map_pages; i++)
+        ftl->map_ppa[i] = FTL_PPA_NONE;
+    for (uint32_t s = 0; s < cache_pages; s++)
+        ftl->cmt_mpn[s] = FTL_PPA_NONE;
+
+    ftl->map_half_blocks = half;
+    ftl->map_active_half = 0;
+    ftl->map_wp_block    = 0;
+    ftl->map_wp_page     = 0;
+    ftl->cmt_slots       = cache_pages;
+
+    /* The full table is no longer the authority, so it goes away. That is
+     * the point of the exercise: the memory is actually released, not just
+     * accounted differently. */
+    free(ftl->l2p);
+    ftl->l2p = NULL;
+    ftl->map_mode = MAP_CACHED;
+    return FTL_OK;
+}
+
+ftl_status ftl_flush_map(ftl_dev *ftl)
+{
+    if (ftl == NULL)
+        return FTL_ERR_BOUNDS;
+    if (ftl->map_mode != MAP_CACHED)
+        return FTL_OK;
+
+    for (uint32_t s = 0; s < ftl->cmt_slots; s++) {
+        if (ftl->cmt_mpn[s] == FTL_PPA_NONE || !ftl->cmt_dirty[s])
+            continue;
+        ftl_status st = map_page_write(ftl, ftl->cmt_mpn[s],
+                                       cmt_slot_entries(ftl, s));
+        if (st != FTL_OK)
+            return st;
+        ftl->cmt_dirty[s] = 0;
+    }
+    return FTL_OK;
+}
+
+uint64_t ftl_dram_bytes(const ftl_dev *ftl, uint64_t *out_mapping,
+                        uint64_t *out_livemap, uint64_t *out_other)
+{
+    if (ftl == NULL || ftl->nand == NULL) {
+        if (out_mapping) *out_mapping = 0;
+        if (out_livemap) *out_livemap = 0;
+        if (out_other)   *out_other = 0;
+        return 0;
+    }
+
+    uint64_t mapping;
+    if (ftl->map_mode == MAP_FULL) {
+        mapping = (uint64_t)ftl->num_logical_pages * sizeof(uint32_t);
+    } else {
+        /* The directory, plus the cached map pages and their bookkeeping. */
+        mapping = (uint64_t)ftl->num_map_pages * sizeof(uint32_t)
+                + (uint64_t)ftl->cmt_slots *
+                  ((uint64_t)ftl->entries_per_map * sizeof(uint32_t)
+                   + sizeof(uint32_t)      /* which map page */
+                   + 1u                    /* dirty flag */
+                   + sizeof(uint64_t));    /* LRU stamp */
+    }
+
+    uint64_t livemap = (uint64_t)live_words(ftl->num_physical_pages) *
+                       sizeof(uint32_t);
+
+    uint64_t nb = ftl->nand->num_blocks;
+    uint64_t other = nb * sizeof(uint32_t)      /* live pages per block */
+                   + nb * sizeof(uint32_t)      /* the free list */
+                   + nb * 1u                    /* free flags */
+                   + nb * 1u                    /* reserved flags */
+                   + nb * sizeof(uint64_t);     /* when each block opened */
+
+    if (out_mapping) *out_mapping = mapping;
+    if (out_livemap) *out_livemap = livemap;
+    if (out_other)   *out_other = other;
+    return mapping + livemap + other;
+}
+
+double ftl_map_hit_rate(const ftl_dev *ftl)
+{
+    if (ftl == NULL)
+        return 0.0;
+    if (ftl->map_mode == MAP_FULL)
+        return 1.0;                 /* the whole table is resident */
+    uint64_t total = ftl->map_hits + ftl->map_misses;
+    if (total == 0)
+        return 0.0;
+    return (double)ftl->map_hits / (double)total;
 }
 
 /* ---- free block handling ----------------------------------------------- */
@@ -214,15 +630,15 @@ static ftl_status open_next_block(ftl_dev *ftl)
  * It is simply marked dead so that phase 3 knows it need not be copied. */
 static void drop_mapping(ftl_dev *ftl, uint32_t lpn)
 {
-    uint32_t old = ftl->l2p[lpn];
+    uint32_t old = l2p_get(ftl, lpn);
     if (old == FTL_PPA_NONE)
         return;
 
     uint32_t blk = ppa_block(ftl, old);
-    ftl->page_live[old] = 0;
+    page_live_set(ftl, old, 0);
     if (ftl->block_live[blk] > 0)
         ftl->block_live[blk]--;
-    ftl->l2p[lpn] = FTL_PPA_NONE;
+    l2p_set(ftl, lpn, FTL_PPA_NONE);
     ftl->discarded_pages++;
 }
 
@@ -256,8 +672,9 @@ static ftl_status program_into_open(ftl_dev *ftl, uint32_t lpn,
 
         ftl_oob oob = {
             .magic = FTL_OOB_MAGIC,
-            .lpn   = lpn,
-            .seq   = ftl->seq + 1
+            .id    = lpn,
+            .seq   = (uint32_t)(ftl->seq + 1),
+            .kind  = FTL_PAGE_DATA
         };
 
         nand_status ns = nand_program(ftl->nand, blk, page, buf, &oob);
@@ -287,14 +704,14 @@ static ftl_status program_into_open(ftl_dev *ftl, uint32_t lpn,
 static void remap(ftl_dev *ftl, uint32_t lpn, uint32_t ppa)
 {
     drop_mapping(ftl, lpn);
-    ftl->l2p[lpn]       = ppa;
-    ftl->page_live[ppa] = 1;
+    l2p_set(ftl, lpn, ppa);
+    page_live_set(ftl, ppa, 1);
     ftl->block_live[ppa_block(ftl, ppa)]++;
 }
 
 ftl_status ftl_write(ftl_dev *ftl, uint32_t lpn, const void *buf)
 {
-    if (ftl == NULL || ftl->l2p == NULL || lpn >= ftl->num_logical_pages)
+    if (ftl == NULL || ftl->nand == NULL || lpn >= ftl->num_logical_pages)
         return FTL_ERR_BOUNDS;
 
     /* Collect before writing, not after failing. Waiting until there is no
@@ -348,6 +765,7 @@ static int block_is_candidate(const ftl_dev *ftl, uint32_t blk)
     /* Free blocks hold nothing, the open block is still being filled, and a
      * bad block can never be erased again. */
     return !ftl->block_free[blk]
+        && !ftl->block_reserved[blk]      /* the map region is not data */
         && blk != ftl->open_block
         && !nand_is_bad(ftl->nand, blk);
 }
@@ -429,7 +847,7 @@ static ftl_status reclaim_block(ftl_dev *ftl, uint32_t victim,
     for (uint32_t p = 0; p < written; p++) {
         uint32_t ppa = ppa_of(ftl, victim, p);
 
-        if (!ftl->page_live[ppa]) {
+        if (!page_live_get(ftl, ppa)) {
             ftl->gc_pages_free++;      /* dead: reclaimed for free */
             continue;
         }
@@ -446,16 +864,16 @@ static ftl_status reclaim_block(ftl_dev *ftl, uint32_t victim,
          * reason a physical page can be moved without a reverse table in
          * RAM — and it is the same mechanism phase 7 will use to rebuild the
          * mapping after a power cut. */
-        if (oob.magic != FTL_OOB_MAGIC || oob.lpn >= ftl->num_logical_pages ||
-            ftl->l2p[oob.lpn] != ppa)
+        if (oob.magic != FTL_OOB_MAGIC || oob.kind != FTL_PAGE_DATA ||
+            oob.id >= ftl->num_logical_pages || l2p_get(ftl, oob.id) != ppa)
             return FTL_ERR_FLASH;      /* live mark and mapping disagree */
 
         uint32_t new_ppa;
-        ftl_status st = program_into_open(ftl, oob.lpn, ftl->gc_buf, &new_ppa);
+        ftl_status st = program_into_open(ftl, oob.id, ftl->gc_buf, &new_ppa);
         if (st != FTL_OK)
             return st;
 
-        remap(ftl, oob.lpn, new_ppa);
+        remap(ftl, oob.id, new_ppa);
         ftl->gc_pages_copied++;
         copied++;
         /* host_writes is deliberately not touched: the host did not ask for
@@ -513,7 +931,7 @@ static ftl_status wear_level_once(ftl_dev *ftl)
     uint32_t most = 0;
 
     for (uint32_t b = 0; b < ftl->nand->num_blocks; b++) {
-        if (nand_is_bad(ftl->nand, b))
+        if (nand_is_bad(ftl->nand, b) || ftl->block_reserved[b])
             continue;
         uint32_t e = nand_erase_count(ftl->nand, b);
         if (e > most)
@@ -541,7 +959,7 @@ static ftl_status wear_level_once(ftl_dev *ftl)
 
 ftl_status ftl_gc(ftl_dev *ftl, uint32_t want_free)
 {
-    if (ftl == NULL || ftl->l2p == NULL)
+    if (ftl == NULL || ftl->nand == NULL)
         return FTL_ERR_BOUNDS;
     if (ftl->gc_running)
         return FTL_OK;            /* already collecting; do not recurse */
@@ -573,13 +991,13 @@ ftl_status ftl_gc(ftl_dev *ftl, uint32_t want_free)
 
 ftl_status ftl_read(ftl_dev *ftl, uint32_t lpn, void *buf)
 {
-    if (ftl == NULL || ftl->l2p == NULL || lpn >= ftl->num_logical_pages) {
+    if (ftl == NULL || ftl->nand == NULL || lpn >= ftl->num_logical_pages) {
         if (buf != NULL && ftl != NULL && ftl->nand != NULL)
             memset(buf, 0, ftl->nand->page_size);
         return FTL_ERR_BOUNDS;
     }
 
-    uint32_t ppa = ftl->l2p[lpn];
+    uint32_t ppa = l2p_get(ftl, lpn);
     if (ppa == FTL_PPA_NONE) {
         /* Never written. A real NVMe drive hands back zeros rather than
          * refusing, so we do the same and report it in the status code. */
@@ -603,7 +1021,7 @@ ftl_status ftl_read(ftl_dev *ftl, uint32_t lpn, void *buf)
 
 ftl_status ftl_trim(ftl_dev *ftl, uint32_t lpn)
 {
-    if (ftl == NULL || ftl->l2p == NULL || lpn >= ftl->num_logical_pages)
+    if (ftl == NULL || ftl->nand == NULL || lpn >= ftl->num_logical_pages)
         return FTL_ERR_BOUNDS;
     drop_mapping(ftl, lpn);
     return FTL_OK;
@@ -633,7 +1051,7 @@ double ftl_utilisation(const ftl_dev *ftl)
 
 int ftl_check(const ftl_dev *ftl, FILE *out)
 {
-    if (ftl == NULL || ftl->l2p == NULL)
+    if (ftl == NULL || ftl->nand == NULL)
         return 1;
     if (out == NULL)
         out = stderr;
@@ -644,7 +1062,7 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
     /* Forward direction: everything the table points at must be live, and it
      * must not be past the write pointer of the block it lives in. */
     for (uint32_t lpn = 0; lpn < ftl->num_logical_pages; lpn++) {
-        uint32_t ppa = ftl->l2p[lpn];
+        uint32_t ppa = l2p_peek(ftl, lpn);
         if (ppa == FTL_PPA_NONE)
             continue;
         mapped++;
@@ -655,7 +1073,7 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
             bad++;
             continue;
         }
-        if (!ftl->page_live[ppa]) {
+        if (!page_live_get(ftl, ppa)) {
             fprintf(out, "  lpn %u maps to ppa %u, which is marked dead\n",
                     lpn, ppa);
             bad++;
@@ -677,7 +1095,7 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
      * reclaimed — a leak that would quietly shrink the drive. */
     uint64_t live_pages = 0;
     for (uint32_t ppa = 0; ppa < ftl->num_physical_pages; ppa++)
-        if (ftl->page_live[ppa])
+        if (page_live_get(ftl, ppa))
             live_pages++;
 
     if (live_pages != mapped) {
@@ -691,7 +1109,7 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
     for (uint32_t b = 0; b < ftl->nand->num_blocks; b++) {
         uint32_t counted = 0;
         for (uint32_t p = 0; p < ftl->nand->pages_per_block; p++)
-            if (ftl->page_live[ppa_of(ftl, b, p)])
+            if (page_live_get(ftl, ppa_of(ftl, b, p)))
                 counted++;
         if (counted != ftl->block_live[b]) {
             fprintf(out, "  block %u: counter says %u live, really %u\n",
@@ -863,6 +1281,26 @@ void ftl_stats_print(const ftl_dev *ftl, FILE *out)
                 (double)ftl->gc_pages_copied /
                     (double)ftl->gc_blocks_reclaimed,
                 ppb);
+
+    if (ftl->map_mode == MAP_CACHED) {
+        uint64_t mapping, livemap, other;
+        uint64_t total = ftl_dram_bytes(ftl, &mapping, &livemap, &other);
+        fprintf(out, "  map    : %u map pages of %u entries, %u cached "
+                     "(%.1f%%), hit rate %.2f%%\n",
+                ftl->num_map_pages, ftl->entries_per_map, ftl->cmt_slots,
+                100.0 * (double)ftl->cmt_slots / (double)ftl->num_map_pages,
+                100.0 * ftl_map_hit_rate(ftl));
+        fprintf(out, "           flash: %llu reads, %llu writes, "
+                     "%llu evictions, %llu compactions\n",
+                (unsigned long long)ftl->map_reads,
+                (unsigned long long)ftl->map_writes,
+                (unsigned long long)ftl->map_evictions,
+                (unsigned long long)ftl->map_compactions);
+        fprintf(out, "  dram   : %llu B total (mapping %llu, live bitmap "
+                     "%llu, other %llu)\n",
+                (unsigned long long)total, (unsigned long long)mapping,
+                (unsigned long long)livemap, (unsigned long long)other);
+    }
 
     uint32_t emin, emax;
     uint32_t spread = ftl_erase_spread(ftl, &emin, &emax);

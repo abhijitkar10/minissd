@@ -6,9 +6,9 @@ It models a NAND flash chip, the firmware that manages it (the Flash
 Translation Layer), and the NVMe interface a computer uses to talk to it.
 No hardware needed. No external libraries. It runs on a laptop.
 
-**Status:** Phases 1–5 of 7 complete — the NAND flash model, the Flash
-Translation Layer, garbage collection, wear levelling, and the NVMe front
-end.
+**Status:** Phases 1–6 of 7 complete — the NAND flash model, the Flash
+Translation Layer, garbage collection, wear levelling, the NVMe front end,
+and the demand-paged mapping cache.
 
 ---
 
@@ -217,6 +217,77 @@ that moves no data, and 4 KB I/O costs **32× the doorbells per megabyte** of
 get programmed either way. Larger I/O buys fewer commands, not faster flash,
 which is exactly why protocol overhead is worth measuring on its own.
 
+### Phase 6 — the mapping table, and what it costs to keep
+
+The mapping table is 4 bytes per logical page. That is nothing at the sizes
+this simulator runs at and impossible at real ones: a 1 TB drive with 4 KB
+pages has 256 million logical pages, so a fully resident table wants a
+gigabyte of controller DRAM. Controllers have tens of megabytes.
+
+So the table moves onto the flash itself, cut into **map pages** of
+`page_size / 4` entries each. RAM keeps a small directory saying where each
+map page currently lives, plus a bounded LRU cache of the pages themselves.
+A lookup that misses costs a flash read; evicting a modified map page costs
+a flash write — **which means a read can cause a write**.
+
+Measured on a 32 MiB drive, filled once then hit with 120,000 random
+operations at three writes per read:
+
+```
+   cache  mapping DRAM  hit rate  map rd/op  map wr/op  compactions    WAF
+     all     209920 B    100.00%          -          -            -  2.444
+       4       3740 B     81.67%       2.24       2.00          144  3.073
+      16      10040 B     82.25%       2.15       1.93          138  3.073
+      64      35240 B     84.45%       1.84       1.66          119  3.073
+     256     136040 B     93.07%       0.74       0.74           53  3.073
+```
+
+```
+   cache   read p50  read p99  read max    write p50  write p99  write max
+     all         50        50        50          500      25500      27700
+       4        100       600    303900         1050      47000     355350
+      64        600       600    301600         1050      43250     345650
+     256         50       600    292250          500      34850     326050
+```
+
+The hit rate is generous, and it is worth knowing why: one host write touches
+the same map page three times — read the old mapping, clear it, write the new
+one — so two of those are hits no matter how small the cache is. **`map rd/op`
+is the honest cost measure**, and it falls steadily with cache size.
+
+Latency is per command through the NVMe path, so it includes whatever that
+command happened to trigger. Three things are visible:
+
+- **The write tail is the collector.** 500 µs to program a page, 25–47 ms for
+  the unlucky command that had to reclaim a block first. That gap is what a
+  user feels and it is invisible in an average.
+- **The read median moves in steps.** A read costs 50 µs if the mapping is
+  cached, 100 µs if it must be fetched, 600 µs if fetching it first forced a
+  modified map page out. The median sits on whichever plateau the workload
+  lands on rather than drifting between them.
+- **The worst tail is map compaction** — ~300 ms, when one command pays to
+  copy the entire live map log into the other half. Real firmware amortises
+  that; this does not, and it is the most obvious thing left to fix.
+
+And the point of the whole exercise, projected to real capacities:
+
+```
+   capacity  map pages   table in RAM     paged   live bitmap  saving   coverage
+     128 GB      32768      128.0 MiB   16.2 MiB      4.6 MiB    7.9x    12.500%
+     256 GB      65536      256.0 MiB   16.3 MiB      9.1 MiB   15.7x     6.250%
+     512 GB     131072      512.0 MiB   16.6 MiB     18.2 MiB   30.9x     3.125%
+    1024 GB     262144     1024.0 MiB   17.1 MiB     36.5 MiB   60.1x     1.562%
+    4096 GB    1048576     4096.0 MiB   20.1 MiB    145.9 MiB  204.3x     0.391%
+```
+
+At 1 TB a resident table wants **1 GB** of controller DRAM. The paged design
+needs **17 MiB** for the same drive — a **60× reduction** — and the directory
+that makes it possible is only 1 MiB of that.
+
+The live-page bitmap is the next structure that would have to move. It is one
+bit per physical page, already 8× cheaper than the byte-per-page version this
+project started with, and still the largest thing left in RAM at 1 TB.
+
 ## Build and run
 
 ```bash
@@ -225,7 +296,7 @@ make demo     # run the measurement tools, print the tables above
 make asan     # tests again, under AddressSanitizer and UBSan
 ```
 
-3,760 checks pass, clean under both gcc and clang with
+3,898 checks pass, clean under both gcc and clang with
 `-Wall -Wextra -Werror -Wconversion`, and clean under sanitizers.
 
 ## Layout
@@ -234,17 +305,21 @@ make asan     # tests again, under AddressSanitizer and UBSan
 include/nand.h     the flash chip's contract, and why each rule exists
 include/ftl.h      the translation layer's contract
 include/nvme.h     the protocol, and why it is shaped this way
+include/metrics.h  latency recording, because averages hide tails
 src/nand.c         the flash model
 src/ftl.c          the page-mapped FTL
 src/nvme.c         queues, doorbells, PRP descriptors, commands
+src/metrics.c      percentiles from recorded samples
 tests/test_nand.c  one test per flash rule
 tests/test_ftl.c   mapping tests, plus randomised read-back verification
 tests/test_nvme.c  queue mechanics, DMA descriptors, command statuses
+tests/test_map.c   the mapping cache, and that it changes nothing visible
 tests/test.h       a small test framework
 tools/demo_fill.c  fills a drive with collection off - the "before" numbers
 tools/demo_gc.c    measures what collection costs - the "after" numbers
 tools/demo_wl.c    measures wear evenness and drive lifetime
 tools/demo_nvme.c  traces the protocol, then measures its overhead
+tools/demo_map.c   mapping DRAM, cache hit rates, latency percentiles
 docs/ROADMAP.md    the seven phases
 docs/DESIGN_DECISIONS.md   every choice, its alternatives, and why
 docs/INTERVIEW.md  questions this project invites, and the answers
@@ -258,7 +333,7 @@ docs/BUILD_LOG.md  what was built when
 3. ✅ Garbage collection — measure write amplification
 4. ✅ Wear levelling — measure erase spread and drive lifetime
 5. ✅ NVMe front end — command queues, doorbells, PRP descriptors
-6. ⬜ Workload generator and metrics — IOPS, p99 latency, WAF
+6. ✅ Mapping cache and metrics — DRAM, p99 latency, hit rates
 7. ⬜ Power-loss recovery — rebuild the map from OOB after a crash
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for what each phase involves.

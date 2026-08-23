@@ -4,6 +4,62 @@ What was built, when, and what it measured. Newest entry at the top.
 
 ---
 
+## 2026-08-23 — Phase 6: mapping cache and latency
+
+**Built:** `MAP_FULL` / `MAP_CACHED` modes, `ftl_set_map`, `ftl_flush_map`,
+`ftl_dram_bytes`, `ftl_lookup`; map region as a two-half log with compaction;
+LRU cache of map pages; live-page marks converted from a byte to a bit per
+page. New `include/metrics.h` + `src/metrics.c` (latency percentiles), wired
+into the NVMe layer so every command is timed. `tests/test_map.c` (138
+checks), `tools/demo_map.c`.
+
+**Measured** (32 MiB drive, 512 B pages, filled once then 120,000 random ops
+at three writes per read):
+
+| cache | mapping DRAM | hit rate | map rd/op | map wr/op | compactions | WAF |
+|---|---|---|---|---|---|---|
+| resident | 209,920 B | 100% | — | — | — | 2.444 |
+| 4 pages | 3,740 B | 81.67% | 2.24 | 2.00 | 144 | 3.073 |
+| 16 pages | 10,040 B | 82.25% | 2.15 | 1.93 | 138 | 3.073 |
+| 64 pages | 35,240 B | 84.45% | 1.84 | 1.66 | 119 | 3.073 |
+| 256 pages | 136,040 B | 93.07% | 0.74 | 0.74 | 53 | 3.073 |
+
+Latency, µs of simulated flash time:
+
+| cache | read p50 | read p99 | read max | write p50 | write p99 | write max |
+|---|---|---|---|---|---|---|
+| resident | 50 | 50 | 50 | 500 | 25,500 | 27,700 |
+| 4 | 100 | 600 | 303,900 | 1,050 | 47,000 | 355,350 |
+| 256 | 50 | 600 | 292,250 | 500 | 34,850 | 326,050 |
+
+Projected to real capacities (4 KB pages, 14% OP, 4096-page cache):
+
+| capacity | table resident | paged | live bitmap | saving |
+|---|---|---|---|---|
+| 128 GB | 128 MiB | 16.2 MiB | 4.6 MiB | 7.9× |
+| 512 GB | 512 MiB | 16.6 MiB | 18.2 MiB | 30.9× |
+| **1 TB** | **1024 MiB** | **17.1 MiB** | 36.5 MiB | **60.1×** |
+| 4 TB | 4096 MiB | 20.1 MiB | 145.9 MiB | 204.3× |
+
+- **60× less mapping DRAM at 1 TB**, at a cost of 0.74–2.24 flash reads per
+  operation and write amplification rising 2.44 → 3.07.
+- The hit rate has a ~67% floor built in: one host write touches the same map
+  page three times. Quote `map rd/op` instead.
+- Write p99 is the garbage collector (25–47 ms against a 500 µs p50).
+- **Worst tail is map compaction at ~300 ms** — one command copies the whole
+  live map log. Real firmware amortises this; the obvious next fix.
+- Live-page marks went from a byte to a bit per page: 256 MB → 32 MB at 1 TB.
+  It is now the largest structure left in RAM.
+
+**Untuned:** map region sized at 4× the table, picked not swept.
+
+**Design decisions:** see `DESIGN_DECISIONS.md` entries 41–49.
+
+**Next:** phase 7, power-loss recovery — rebuild the mapping from the spare
+bytes after an unclean shutdown.
+
+---
+
 ## 2026-08-23 — Phase 5: NVMe front end
 
 **Built:** `include/nvme.h`, `src/nvme.c` (~470 lines), `tests/test_nvme.c`

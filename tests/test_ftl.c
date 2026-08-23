@@ -225,7 +225,7 @@ int main(void)
     CHECK_FTL(ftl_read(&ftl, 7, rbuf), FTL_OK);
     CHECK(memcmp(wbuf, rbuf, sizeof wbuf) == 0);
     CHECK(ftl.l2p[7] != FTL_PPA_NONE);
-    CHECK(ftl.page_live[ftl.l2p[7]] == 1);
+    CHECK(ftl_page_is_live(&ftl, ftl.l2p[7]) == 1);
     CHECK_CONSISTENT(&ftl);
 
     /* ------------------------------------------------------------------ */
@@ -247,8 +247,8 @@ int main(void)
     CHECK_FTL(ftl_write(&ftl, 7, wbuf), FTL_OK);
     uint32_t after = ftl.l2p[7];
     CHECK(after != before);                  /* it physically moved */
-    CHECK(ftl.page_live[before] == 0);       /* old copy is dead */
-    CHECK(ftl.page_live[after]  == 1);
+    CHECK(ftl_page_is_live(&ftl, before) == 0);   /* old copy is dead */
+    CHECK(ftl_page_is_live(&ftl, after)  == 1);
     memset(rbuf, 0, sizeof rbuf);
     CHECK_FTL(ftl_read(&ftl, 7, rbuf), FTL_OK);
     CHECK(memcmp(wbuf, rbuf, sizeof wbuf) == 0);   /* host sees the new data */
@@ -268,7 +268,7 @@ int main(void)
     CHECK_FTL(ftl_trim(&ftl, 7), FTL_OK);
     CHECK(ftl.flash_writes == writes_before);      /* no flash work at all */
     CHECK(ftl.l2p[7] == FTL_PPA_NONE);
-    CHECK(ftl.page_live[after] == 0);
+    CHECK(ftl_page_is_live(&ftl, after) == 0);
     memset(rbuf, 0xAB, sizeof rbuf);
     CHECK_FTL(ftl_read(&ftl, 7, rbuf), FTL_ERR_UNMAPPED);
     CHECK(rbuf[0] == 0);
