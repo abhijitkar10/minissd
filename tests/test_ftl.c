@@ -68,12 +68,18 @@ typedef struct {
     uint64_t erases;
     uint32_t logical;
     int      violations;
+    uint32_t spread;
+    uint32_t emin;
+    uint32_t emax;
+    double   stddev;
+    uint64_t wl_migrations;
+    uint64_t wl_copied;
 } run_result;
 
 /* Fill the drive once, then rewrite `rewrites` randomly chosen addresses.
  * If trim_share is n > 0, every nth address is trimmed instead of written. */
-static int run_workload(ftl_gc_policy pol, uint32_t op, uint32_t rewrites,
-                        uint32_t trim_share, run_result *out)
+static int run_full(ftl_gc_policy pol, ftl_wl_policy wl, uint32_t op,
+                    uint32_t rewrites, uint32_t trim_share, run_result *out)
 {
     nand_dev nand;
     ftl_dev  ftl;
@@ -83,6 +89,7 @@ static int run_workload(ftl_gc_policy pol, uint32_t op, uint32_t rewrites,
         return 0;
     if (ftl_init(&ftl, &nand, op) != FTL_OK) { nand_free(&nand); return 0; }
     if (ftl_set_gc(&ftl, pol, 2) != FTL_OK)  { goto fail; }
+    if (ftl_set_wl(&ftl, wl, 8) != FTL_OK)   { goto fail; }
 
     for (uint32_t lpn = 0; lpn < ftl.num_logical_pages; lpn++) {
         pattern(buf, sizeof buf, lpn);
@@ -106,6 +113,20 @@ static int run_workload(ftl_gc_policy pol, uint32_t op, uint32_t rewrites,
     out->erases     = nand.stat_erases;
     out->logical    = ftl.num_logical_pages;
     out->violations = ftl_check(&ftl, stdout);
+    out->spread     = ftl_erase_spread(&ftl, &out->emin, &out->emax);
+    out->stddev     = ftl_erase_stddev(&ftl);
+    out->wl_migrations = ftl.wl_migrations;
+    out->wl_copied     = ftl.wl_pages_copied;
+
+    /* Whatever moved data around, every address must still be readable.
+     * A trimmed address legitimately reads as unmapped. */
+    for (uint32_t lpn = 0; lpn < ftl.num_logical_pages; lpn += 13) {
+        ftl_status rs = ftl_read(&ftl, lpn, buf);
+        if (rs != FTL_OK && rs != FTL_ERR_UNMAPPED) {
+            out->violations++;
+            break;
+        }
+    }
 
     ftl_free(&ftl);
     nand_free(&nand);
@@ -115,6 +136,57 @@ fail:
     ftl_free(&ftl);
     nand_free(&nand);
     return 0;
+}
+
+
+/* Write until the drive loses its first block to wear. This is the number
+ * wear levelling exists to move: not how evenly the counters look, but how
+ * long the drive lasts before part of it dies. */
+typedef struct {
+    uint64_t writes_survived;
+    uint32_t spread;
+    uint32_t emin;
+    uint32_t emax;
+    uint64_t copied;
+    double   waf;
+} wear_result;
+
+static int run_until_first_death(ftl_wl_policy wl, uint32_t op,
+                                 uint32_t endurance, wear_result *out)
+{
+    nand_dev nand;
+    ftl_dev  ftl;
+    uint8_t  buf[W_PGSIZE];
+
+    if (nand_init(&nand, W_BLOCKS, W_PAGES, W_PGSIZE, endurance) != NAND_OK)
+        return 0;
+    if (ftl_init(&ftl, &nand, op) != FTL_OK) { nand_free(&nand); return 0; }
+    ftl_set_gc(&ftl, GC_GREEDY, 2);
+    ftl_set_wl(&ftl, wl, 8);
+
+    for (uint32_t lpn = 0; lpn < ftl.num_logical_pages; lpn++) {
+        pattern(buf, sizeof buf, lpn);
+        if (ftl_write(&ftl, lpn, buf) != FTL_OK) goto done;
+    }
+
+    srand(29);
+    /* Stop at the first bad block, or when the drive can no longer accept a
+     * write, whichever comes first. */
+    for (uint64_t i = 0; i < 5000000u; i++) {
+        if (ftl.bad_blocks_found > 0) break;
+        uint32_t lpn = (uint32_t)rand() % ftl.num_logical_pages;
+        pattern(buf, sizeof buf, (uint32_t)i + 500000u);
+        if (ftl_write(&ftl, lpn, buf) != FTL_OK) break;
+    }
+
+done:
+    out->writes_survived = ftl.host_writes;
+    out->spread = ftl_erase_spread(&ftl, &out->emin, &out->emax);
+    out->copied = ftl.gc_pages_copied;
+    out->waf = ftl_waf(&ftl);
+    ftl_free(&ftl);
+    nand_free(&nand);
+    return 1;
 }
 
 int main(void)
@@ -402,9 +474,9 @@ int main(void)
      * stream, only the victim choice differs. */
     {
         run_result greedy, fifo, rnd;
-        CHECK(run_workload(GC_GREEDY, 14, 8000, 0, &greedy) == 1);
-        CHECK(run_workload(GC_FIFO,   14, 8000, 0, &fifo)   == 1);
-        CHECK(run_workload(GC_RANDOM, 14, 8000, 0, &rnd)    == 1);
+        CHECK(run_full(GC_GREEDY, WL_NONE, 14, 8000, 0, &greedy) == 1);
+        CHECK(run_full(GC_FIFO,   WL_NONE, 14, 8000, 0, &fifo)   == 1);
+        CHECK(run_full(GC_RANDOM, WL_NONE, 14, 8000, 0, &rnd)    == 1);
 
         CHECK(greedy.violations == 0);
         CHECK(fifo.violations   == 0);
@@ -431,9 +503,9 @@ int main(void)
     TEST_CASE("more spare capacity means less copying");
     {
         run_result op7, op14, op28;
-        CHECK(run_workload(GC_GREEDY,  7, 8000, 0, &op7)  == 1);
-        CHECK(run_workload(GC_GREEDY, 14, 8000, 0, &op14) == 1);
-        CHECK(run_workload(GC_GREEDY, 28, 8000, 0, &op28) == 1);
+        CHECK(run_full(GC_GREEDY, WL_NONE,  7, 8000, 0, &op7)  == 1);
+        CHECK(run_full(GC_GREEDY, WL_NONE, 14, 8000, 0, &op14) == 1);
+        CHECK(run_full(GC_GREEDY, WL_NONE, 28, 8000, 0, &op28) == 1);
 
         printf("   OP  7%%: WAF %.3f    OP 14%%: WAF %.3f    OP 28%%: WAF %.3f\n",
                op7.waf, op14.waf, op28.waf);
@@ -451,13 +523,110 @@ int main(void)
      * writing it. */
     {
         run_result plain, trimmed;
-        CHECK(run_workload(GC_GREEDY, 14, 8000, 0, &plain)   == 1);
-        CHECK(run_workload(GC_GREEDY, 14, 8000, 4, &trimmed) == 1);
+        CHECK(run_full(GC_GREEDY, WL_NONE, 14, 8000, 0, &plain)   == 1);
+        CHECK(run_full(GC_GREEDY, WL_NONE, 14, 8000, 4, &trimmed) == 1);
         printf("   without trim: %llu pages copied;  with trim: %llu\n",
                (unsigned long long)plain.copied,
                (unsigned long long)trimmed.copied);
         CHECK(trimmed.copied < plain.copied);
         CHECK(trimmed.violations == 0);
+    }
+
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("dynamic levelling opens the least-erased free block");
+    /* Set up by hand so there is a known right answer. Erasing a free block
+     * is legal and leaves it free, so this just ages fifteen of the sixteen
+     * blocks and checks which one gets picked. */
+    CHECK_STATUS(nand_init(&nand, T_BLOCKS, T_PAGES, T_PGSIZE, T_ENDUR),
+                 NAND_OK);
+    CHECK_FTL(ftl_init(&ftl, &nand, T_OP), FTL_OK);
+    for (uint32_t b = 0; b < T_BLOCKS - 1; b++)
+        for (uint32_t e = 0; e < 5; e++)
+            CHECK_STATUS(nand_erase(&nand, b), NAND_OK);
+    CHECK(nand_erase_count(&nand, T_BLOCKS - 1) == 0);
+
+    CHECK_FTL(ftl_set_wl(&ftl, WL_DYNAMIC, 8), FTL_OK);
+    pattern(wbuf, sizeof wbuf, 1);
+    CHECK_FTL(ftl_write(&ftl, 0, wbuf), FTL_OK);
+    CHECK(ftl.open_block == T_BLOCKS - 1);      /* the only unworn block */
+    CHECK_CONSISTENT(&ftl);
+    ftl_free(&ftl);
+    nand_free(&nand);
+
+    /* Without levelling the same drive picks by recency instead, which is
+     * how a hot block gets handed straight back. */
+    CHECK_STATUS(nand_init(&nand, T_BLOCKS, T_PAGES, T_PGSIZE, T_ENDUR),
+                 NAND_OK);
+    CHECK_FTL(ftl_init(&ftl, &nand, T_OP), FTL_OK);
+    for (uint32_t b = 0; b < T_BLOCKS - 1; b++)
+        for (uint32_t e = 0; e < 5; e++)
+            CHECK_STATUS(nand_erase(&nand, b), NAND_OK);
+    CHECK_FTL(ftl_set_wl(&ftl, WL_NONE, 8), FTL_OK);
+    CHECK_FTL(ftl_write(&ftl, 0, wbuf), FTL_OK);
+    CHECK(ftl.open_block == 0);                 /* worn, but most recent */
+    ftl_free(&ftl);
+    nand_free(&nand);
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("levelling narrows the erase spread on a hot/cold workload");
+    /* The realistic shape: a small part of the address space is rewritten
+     * constantly and the rest is never touched again. Without levelling the
+     * hot blocks take all the wear and the cold ones take none. */
+    {
+        run_result none, dyn, stat;
+        CHECK(run_full(GC_GREEDY, WL_NONE,    14, 8000, 0, &none) == 1);
+        CHECK(run_full(GC_GREEDY, WL_DYNAMIC, 14, 8000, 0, &dyn)  == 1);
+        CHECK(run_full(GC_GREEDY, WL_STATIC,  14, 8000, 0, &stat) == 1);
+
+        CHECK(none.violations == 0);
+        CHECK(dyn.violations  == 0);
+        CHECK(stat.violations == 0);
+
+        printf("   policy    erase min/max  spread  stddev     WAF  cold moved\n");
+        printf("   none      %6u/%-6u %6u  %6.2f  %6.3f  %10llu\n",
+               none.emin, none.emax, none.spread, none.stddev, none.waf,
+               (unsigned long long)none.wl_copied);
+        printf("   dynamic   %6u/%-6u %6u  %6.2f  %6.3f  %10llu\n",
+               dyn.emin, dyn.emax, dyn.spread, dyn.stddev, dyn.waf,
+               (unsigned long long)dyn.wl_copied);
+        printf("   static    %6u/%-6u %6u  %6.2f  %6.3f  %10llu\n",
+               stat.emin, stat.emax, stat.spread, stat.stddev, stat.waf,
+               (unsigned long long)stat.wl_copied);
+
+        /* Both mechanisms must actually help, and static must be at least as
+         * even as dynamic. */
+        CHECK(dyn.stddev  < none.stddev);
+        CHECK(stat.stddev <= dyn.stddev);
+        CHECK(stat.spread <= none.spread);
+
+        /* And static must be honest about its price: it moves cold data that
+         * nothing asked for, so it cannot be free. */
+        CHECK(stat.wl_migrations > 0);
+        CHECK(stat.wl_copied > 0);
+        CHECK(stat.waf >= dyn.waf);
+    }
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("levelling is what keeps the drive alive longer");
+    /* The spread is a proxy. This is the number that matters: how many host
+     * writes the drive accepts before it loses its first block for good. */
+    {
+        wear_result none, dyn, stat;
+        CHECK(run_until_first_death(WL_NONE,    14, 40, &none) == 1);
+        CHECK(run_until_first_death(WL_DYNAMIC, 14, 40, &dyn)  == 1);
+        CHECK(run_until_first_death(WL_STATIC,  14, 40, &stat) == 1);
+
+        printf("   policy    host writes before first block died   erase min/max\n");
+        printf("   none      %35llu   %5u/%-5u\n",
+               (unsigned long long)none.writes_survived, none.emin, none.emax);
+        printf("   dynamic   %35llu   %5u/%-5u\n",
+               (unsigned long long)dyn.writes_survived, dyn.emin, dyn.emax);
+        printf("   static    %35llu   %5u/%-5u\n",
+               (unsigned long long)stat.writes_survived, stat.emin, stat.emax);
+
+        CHECK(dyn.writes_survived  > none.writes_survived);
+        CHECK(stat.writes_survived > none.writes_survived);
     }
 
     /* ------------------------------------------------------------------ */

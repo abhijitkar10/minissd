@@ -19,7 +19,7 @@ the code print.** Run `make test`, look at the output, then talk.
 > policy and watch write amplification move.
 
 *(Two of the three layers are built. Say what is done, not what is planned —
-"I'm on phase 4 of 7, wear levelling" is a perfectly good answer, and it
+"I'm on phase 5 of 7, the NVMe front end" is a perfectly good answer, and it
 invites the follow-up you actually want.)*
 
 ---
@@ -294,12 +294,98 @@ policy would otherwise do.
 
 ---
 
+## Phase 4 questions
+
+### "What problem does wear levelling actually solve?"
+
+Every flash block dies after a fixed number of erases. A garbage collector
+that is good at its job keeps reclaiming whichever blocks hold data that is
+being rewritten, because those are the emptiest. Blocks holding cold data are
+never freed, so they are never erased, and they sit at zero erases forever.
+
+The result is that part of the drive wears out while the rest is nearly new.
+In my measurement before levelling, some blocks had been erased 34 times and
+three blocks had never been erased at all. Every unerased block is endurance
+the drive paid for and is not using.
+
+### "What did it buy you?"
+
+Drive lifetime — host writes accepted before the first block died for good:
+
+| policy | host writes | relative |
+|---|---|---|
+| none | 130,246 | 1.00x |
+| dynamic | 167,783 | 1.29x |
+| static | 189,383 | **1.45x** |
+
+So 45% more life. I report lifetime rather than erase spread because spread
+is a proxy — nobody buys a drive for its erase histogram.
+
+### "What are the two mechanisms and why do you need both?"
+
+*Dynamic* levelling changes which free block gets opened: the least-erased one
+instead of the most recently freed one. It costs a scan of the free list and
+nothing else. But it can only level blocks that something has already freed,
+and a block full of cold data is never freed — so it cannot fix the worst
+case. It got the spread from 34 down to 29 and lifetime up 29%.
+
+*Static* levelling is the blunt fix. When the gap between the most- and
+least-erased block grows past a threshold, it forcibly reclaims the
+least-erased block that is in use, evicting its cold data into the rotation
+and putting the young block back to work. It is the only mechanism that moves
+data nobody asked to move. It got the spread down to 16, eliminated unerased
+blocks entirely, and added another 16% of life.
+
+### "Static levelling copies cold data for no reason. What does that cost?"
+
+Less than I expected, and the reason is worth explaining. It moved 78,964
+cold pages, but total pages copied only rose from 167,609 to 169,153 — under
+1%. Write amplification went from 3.963 to 3.990.
+
+The copying substitutes rather than adds. Emptying a cold block hands the
+collector a block that costs nothing to reclaim later, so collection does
+correspondingly less work. On this workload levelling very nearly pays for
+itself.
+
+I would not claim that generally. My workload puts 90% of writes into 10% of
+the addresses, so there is a lot of genuinely cold data to find. On a uniform
+workload every block is hot, there is nothing to level, and the copying would
+be pure cost.
+
+### "Why did you use a skewed workload?"
+
+Because a uniform random workload has no cold data in it, so there is nothing
+for wear levelling to do and the measurement would show it doing nothing. Real
+workloads are skewed — a small part of a filesystem changes constantly and
+most of it never changes at all. 90/10 is the shape I picked, and I would say
+so rather than presenting it as the general case.
+
+### "Why pick the least-erased block instead of tracking which data is
+coldest?"
+
+Erase count is already tracked and it is a decent proxy: a block that has
+rarely been erased is a block whose data rarely changes. Tracking how long ago
+each logical page was written would mean another table the size of the
+mapping table — and the mapping table's memory footprint is already the
+biggest problem in this design. Spending memory to save memory would be the
+wrong trade.
+
+### "Static levelling has a threshold. How did you pick it?"
+
+It is the erase-count gap the drive tolerates before it starts forcing
+migrations, defaulted to 16. Too small and the drive copies cold data
+constantly for no benefit; too large and blocks are dying before anything
+happens. I have not swept it — I picked a value in the plausible middle and
+measured at that value. If someone asked me to defend the exact number I would
+say it is untuned, and that sweeping it is the obvious next experiment.
+
+---
+
 ## Questions to be ready for, but not yet answerable
 
 Do not bluff these. "That's the next phase" is a fine answer.
 
-- How much does wear levelling reduce the erase spread, and what does it cost
-  in write amplification?
 - How does the host actually submit a command over PCIe?
 - What are your p99 write latencies, and what causes the tail?
+- How much DRAM does your mapping table need, and how would you shrink it?
 - What happens if power is lost midway through a garbage-collection copy?

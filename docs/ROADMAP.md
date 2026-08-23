@@ -55,7 +55,7 @@ easiest one available and every later one is fuller.
 
 ---
 
-### Phase 4 — wear levelling ⬜
+### Phase 4 — wear levelling ✅
 
 Blocks die after a fixed number of erases. Left alone, blocks holding
 frequently-changed data get erased constantly while blocks holding cold data
@@ -65,11 +65,14 @@ Two mechanisms: bias free-block selection toward the least-erased block
 (dynamic), and periodically move cold data out of a young block so that block
 can join the rotation (static).
 
-**Ends with:** max-minus-min erase count across blocks, measured before and
-after. Also the cost — static wear levelling makes write amplification worse,
-and you should be able to say by how much.
+**Ended with:** erase spread 34 → 16 and, more usefully, drive lifetime up
+45% (130,246 → 189,383 host writes before the first block died). Dynamic
+levelling alone gave 29% of that for almost no cost. Static levelling's cold
+copies turned out to substitute for collection work rather than add to it, so
+write amplification rose only from 3.963 to 3.990 — true on this skewed
+workload, and it would not be on a uniform one.
 
-The "before" number already exists. After phase 3's measurement run the erase
+The "before" number already existed. After phase 3's measurement run the erase
 counts ranged from 0 to 28 under greedy: some blocks had been erased
 twenty-eight times and others never once. Greedy is the worst offender
 precisely because it is good at its job — it keeps returning to whichever

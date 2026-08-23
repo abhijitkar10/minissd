@@ -72,6 +72,31 @@ typedef struct {
  *   RANDOM  a uniformly random used block. The honest baseline: any policy
  *           that cannot beat coin-flipping is not a policy.
  */
+/* How the firmware spreads erases across blocks.
+ *
+ * Every block dies after a fixed number of erases. Left alone, a collector
+ * keeps reclaiming whichever blocks hold data that changes often, and never
+ * touches blocks holding data that does not. Part of the drive then wears out
+ * while the rest is still nearly new, and the drive is dead either way.
+ *
+ *   WL_NONE     take whatever block was freed most recently. Phase 3's
+ *               behaviour, kept as the "before" measurement.
+ *   WL_DYNAMIC  when opening a block, take the least-erased free one. Costs
+ *               a scan of the free list and nothing else. It only levels
+ *               blocks that get freed, so cold data still never moves.
+ *   WL_STATIC   dynamic, plus: when the gap between the most- and
+ *               least-erased block grows too wide, forcibly reclaim the
+ *               least-erased block in use. That evicts cold data into the
+ *               rotation and puts a young block back to work. It is the only
+ *               mechanism that touches data nobody is writing to, and it is
+ *               not free — those copies are pure extra write amplification.
+ */
+typedef enum {
+    WL_NONE = 0,
+    WL_DYNAMIC,
+    WL_STATIC
+} ftl_wl_policy;
+
 typedef enum {
     GC_GREEDY = 0,
     GC_FIFO,
@@ -143,6 +168,12 @@ typedef struct {
     uint64_t  gc_fallbacks;       /* times a policy picked a fully-live block */
     uint8_t  *gc_buf;             /* one page of scratch, for moving data */
 
+    /* Wear levelling. */
+    ftl_wl_policy wl_policy;
+    uint32_t  wl_threshold;       /* erase-count gap that triggers a migration */
+    uint64_t  wl_migrations;      /* young blocks forcibly recycled */
+    uint64_t  wl_pages_copied;    /* cold pages moved; the price of levelling */
+
     nand_status last_nand;      /* last chip error, for diagnosis */
 } ftl_dev;
 
@@ -164,6 +195,26 @@ ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent);
  * the phase-2 behaviour stays testable and how the "before" column of any
  * measurement gets produced. */
 ftl_status ftl_set_gc(ftl_dev *ftl, ftl_gc_policy policy, uint32_t trigger);
+
+/* Choose the wear-levelling policy.
+ *
+ * threshold only matters for WL_STATIC: it is how far the most-erased block
+ * may run ahead of the least-erased one before the firmware starts forcing
+ * cold data to move. Too small and the drive copies cold data constantly for
+ * no reason; too large and blocks are already dying before anything happens.
+ * The default is 16. */
+ftl_status ftl_set_wl(ftl_dev *ftl, ftl_wl_policy policy, uint32_t threshold);
+
+/* Erase counts across the whole chip, bad blocks included. Returns the
+ * spread (max - min); min and max may be NULL. This is the number wear
+ * levelling exists to shrink. */
+uint32_t ftl_erase_spread(const ftl_dev *ftl, uint32_t *out_min,
+                          uint32_t *out_max);
+
+/* Standard deviation of erase counts. The spread is one pair of blocks; this
+ * says whether the whole drive is wearing evenly or just the extremes are
+ * close together. */
+double ftl_erase_stddev(const ftl_dev *ftl);
 
 void ftl_free(ftl_dev *ftl);
 
@@ -203,6 +254,7 @@ double ftl_utilisation(const ftl_dev *ftl);
 int ftl_check(const ftl_dev *ftl, FILE *out);
 
 const char *ftl_gc_policy_name(ftl_gc_policy p);
+const char *ftl_wl_policy_name(ftl_wl_policy p);
 const char *ftl_strerror(ftl_status st);
 void ftl_stats_print(const ftl_dev *ftl, FILE *out);
 

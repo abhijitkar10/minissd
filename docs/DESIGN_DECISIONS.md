@@ -371,3 +371,88 @@ reports write amplification for the rewrite phase alone.
 nothing can be collected — it is a free ride at exactly 1.0. Including it
 would drag every number down and make the drive look better the shorter the
 test. Steady state is what a drive actually lives in.
+
+---
+
+## Phase 4 — wear levelling
+
+### 28. Two mechanisms, kept separate and separately measurable
+
+**Decided:** `WL_DYNAMIC` changes which free block gets opened; `WL_STATIC`
+adds forced migration of cold data. `WL_NONE` keeps phase 3's behaviour.
+
+**Alternatives:** one combined "wear levelling on" switch.
+
+**Why:** they solve different halves of the problem and cost wildly different
+amounts. Dynamic is nearly free — a scan of the free list — and it buys a 29%
+longer drive life on its own. Static costs real copying and buys another 16%.
+Being able to say which half did what is the difference between "I added wear
+levelling" and understanding it. Keeping `WL_NONE` gives every measurement its
+"before" column.
+
+### 29. Dynamic levelling lives in the free-block picker
+
+**Decided:** the only change is which entry `open_next_block` takes from the
+free list — most recently freed, or least erased.
+
+**Alternatives:** keep the free list sorted, or use a priority queue.
+
+**Why:** the free list is small (it is the over-provisioned share of the
+drive, and collection keeps it that way), so a linear scan is cheaper than
+maintaining order on every push and pop. The swap-remove that replaces the
+stack pop is safe because the list is a set — nothing about it depends on
+order any more. Phase 3 flagged this exact function as the seam where phase 4
+would land, and it was.
+
+### 30. Static levelling picks the youngest block in use, not the coldest data
+
+**Decided:** the migration target is the block with the lowest erase count
+among blocks holding data.
+
+**Alternatives:** track how long ago each logical page was written and move
+the coldest data specifically.
+
+**Why:** erase count is already tracked, costs nothing, and is a good proxy —
+a block that has rarely been erased is a block whose data rarely changes.
+Tracking per-page age would mean another table the size of the mapping table,
+which is exactly the memory pressure phase 6 is about to fight. The proxy is
+worth more than the precision here.
+
+### 31. Levelling runs on the collection path, not on a timer
+
+**Decided:** `ftl_gc` gives static levelling one chance per collection round.
+
+**Alternatives:** a background timer, or a check every N host writes.
+
+**Why:** it makes levelling happen exactly as often as the drive is actually
+being written to. An idle drive does not need levelling; a hammered one needs
+it constantly, and it gets it. It also means there is one place where blocks
+are reclaimed, so the accounting stays in one piece.
+
+### 32. Lifetime is the headline number, not spread
+
+**Decided:** `demo_wl` measures host writes accepted before the first block
+dies, in addition to erase spread and standard deviation.
+
+**Alternatives:** report evenness alone, which is what the algorithm directly
+controls.
+
+**Why:** spread is a proxy. Nobody buys a drive for its erase histogram. The
+lifetime measurement is also the one that caught something the spread hid:
+static levelling produces a much flatter distribution than dynamic but only
+extends life a further 16%, because some of the writes it spends flattening
+the curve are writes the drive could have spent on the host.
+
+### 33. Report total copies as well as cold copies
+
+**Decided:** `demo_wl` prints both `total copied` and `cold moved`.
+
+**Alternatives:** report only the cost attributable to levelling.
+
+**Why:** it exposed the most interesting result in this phase. Static
+levelling moves 78,964 cold pages, yet total copying rises by under 1%. The
+copying substitutes rather than adds: emptying a cold block hands the
+collector a block that costs nothing to reclaim later. Reporting only the
+levelling cost would have made it look expensive when on this workload it is
+very nearly free — and reporting only the total would have hidden the
+mechanism entirely.

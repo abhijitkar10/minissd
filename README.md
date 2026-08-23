@@ -6,8 +6,8 @@ It models a NAND flash chip, the firmware that manages it (the Flash
 Translation Layer), and the NVMe interface a computer uses to talk to it.
 No hardware needed. No external libraries. It runs on a laptop.
 
-**Status:** Phases 1–3 of 7 complete — the NAND flash model, the Flash
-Translation Layer, and garbage collection.
+**Status:** Phases 1–4 of 7 complete — the NAND flash model, the Flash
+Translation Layer, garbage collection, and wear levelling.
 
 ---
 
@@ -123,9 +123,54 @@ always finds a block with nothing live in it and copies zero pages. WAF stays
 exactly 1.0. That is why the measurement above uses random addresses, and why
 real SSDs are fast on sequential workloads and slow on random ones.
 
-The `erase min/max` column is phase 4's problem. Nothing yet tries to wear
-blocks evenly, and some blocks have been erased 28 times while others have
-never been erased at all.
+The `erase min/max` column was phase 4's problem: some blocks had been erased
+28 times while others had never been erased at all.
+
+### Phase 4 — wear levelling
+
+Every block dies after a fixed number of erases. A collector that is good at
+its job keeps reclaiming whichever blocks hold data being rewritten, and never
+touches blocks holding cold data. Part of the drive wears out while the rest
+is still new, and the drive is dead either way.
+
+Two mechanisms, on a deliberately skewed workload — 90% of writes landing in
+10% of the addresses, which is much closer to real life than uniform random:
+
+```
+  policy    erase min/max  spread   stddev      WAF  total copied  cold moved  unworn
+  none          0/34          34     8.04    3.963       167609           0       3
+  dynamic       0/29          29     7.25    3.972       168121           0       1
+  static       10/26          16     5.23    3.990       169153       78964       0
+```
+
+*Dynamic* levelling opens the least-erased free block instead of the most
+recently freed one. It costs a scan and nothing else — but it can only level
+blocks that something has already freed, and a block full of cold data is
+never freed.
+
+*Static* levelling is the blunt fix: when the gap between the most- and
+least-erased block grows too wide, forcibly reclaim the least-erased block in
+use, evicting its cold data into the rotation. It is the only mechanism that
+moves data nobody asked to move.
+
+The number that actually matters is not evenness but lifetime — how many host
+writes the drive accepts before it loses its first block for good:
+
+```
+  policy     host writes  vs baseline  erase min/max
+  none             130246      1.00x       0/60
+  dynamic          167783      1.29x      25/60
+  static           189383      1.45x      43/60
+```
+
+**Wear levelling extended the drive's life by 45%.**
+
+The surprise is in the `total copied` column above. Static moves 78,964 cold
+pages, yet total copying rises by less than 1%. The work is not extra — it
+substitutes. Emptying a cold block hands the collector a block that costs
+nothing to reclaim later, so collection does correspondingly less. On this
+workload levelling pays for itself. On one with less skew it would not, and
+the honest thing is to say which case you measured.
 
 ## Build and run
 
@@ -135,7 +180,7 @@ make demo     # run the measurement tools, print the tables above
 make asan     # tests again, under AddressSanitizer and UBSan
 ```
 
-2,855 checks pass, clean under both gcc and clang with
+3,034 checks pass, clean under both gcc and clang with
 `-Wall -Wextra -Werror -Wconversion`, and clean under sanitizers.
 
 ## Layout
@@ -150,6 +195,7 @@ tests/test_ftl.c   mapping tests, plus randomised read-back verification
 tests/test.h       a small test framework
 tools/demo_fill.c  fills a drive with collection off - the "before" numbers
 tools/demo_gc.c    measures what collection costs - the "after" numbers
+tools/demo_wl.c    measures wear evenness and drive lifetime
 docs/ROADMAP.md    the seven phases
 docs/DESIGN_DECISIONS.md   every choice, its alternatives, and why
 docs/INTERVIEW.md  questions this project invites, and the answers
@@ -161,7 +207,7 @@ docs/BUILD_LOG.md  what was built when
 1. ✅ NAND flash model
 2. ✅ Page-mapped FTL — the translation table and the write path
 3. ✅ Garbage collection — measure write amplification
-4. ⬜ Wear levelling — measure erase spread
+4. ✅ Wear levelling — measure erase spread and drive lifetime
 5. ⬜ NVMe front end — command queues, doorbells, PRP descriptors
 6. ⬜ Workload generator and metrics — IOPS, p99 latency, WAF
 7. ⬜ Power-loss recovery — rebuild the map from OOB after a crash

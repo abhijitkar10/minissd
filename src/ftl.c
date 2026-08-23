@@ -5,6 +5,7 @@
 
 #include "ftl.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -99,6 +100,20 @@ ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent)
     ftl->gc_policy  = GC_GREEDY;
     ftl->gc_trigger = 2;      /* one block to copy into, one in hand */
     ftl->gc_rng     = 0x9E3779B97F4A7C15ull;
+
+    ftl->wl_policy    = WL_NONE;
+    ftl->wl_threshold = 16;
+    return FTL_OK;
+}
+
+ftl_status ftl_set_wl(ftl_dev *ftl, ftl_wl_policy policy, uint32_t threshold)
+{
+    if (ftl == NULL || threshold < 1)
+        return FTL_ERR_BOUNDS;
+    if (policy != WL_NONE && policy != WL_DYNAMIC && policy != WL_STATIC)
+        return FTL_ERR_BOUNDS;
+    ftl->wl_policy    = policy;
+    ftl->wl_threshold = threshold;
     return FTL_OK;
 }
 
@@ -140,7 +155,27 @@ void ftl_free(ftl_dev *ftl)
 static ftl_status open_next_block(ftl_dev *ftl)
 {
     while (ftl->free_count > 0) {
-        uint32_t blk = ftl->free_blocks[--ftl->free_count];
+        /* Which free block to take is the whole of dynamic wear levelling.
+         * WL_NONE takes the most recently freed one, which is free but keeps
+         * handing back the same hot blocks. Anything else takes the block
+         * that has been erased fewest times, so wear spreads across the pool
+         * instead of pooling in the blocks that turn over quickest. */
+        uint32_t pick = ftl->free_count - 1;
+        if (ftl->wl_policy != WL_NONE) {
+            uint32_t fewest = UINT32_MAX;
+            for (uint32_t i = 0; i < ftl->free_count; i++) {
+                uint32_t e = nand_erase_count(ftl->nand, ftl->free_blocks[i]);
+                if (e < fewest) {
+                    fewest = e;
+                    pick = i;
+                }
+            }
+        }
+
+        uint32_t blk = ftl->free_blocks[pick];
+        /* Swap-remove: the list is a set, so order carries no meaning. */
+        ftl->free_blocks[pick] = ftl->free_blocks[ftl->free_count - 1];
+        ftl->free_count--;
         ftl->block_free[blk] = 0;
 
         if (nand_is_bad(ftl->nand, blk)) {
@@ -379,14 +414,17 @@ static uint32_t pick_victim(ftl_dev *ftl)
     return best;
 }
 
-/* Reclaim exactly one block. */
-static ftl_status gc_reclaim_one(ftl_dev *ftl)
+/* Move everything still live out of one named block, then erase it.
+ *
+ * Garbage collection and static wear levelling both end up here. They differ
+ * only in how the block was chosen: collection wants the block that costs
+ * least to empty, levelling wants the block that has been erased least, and
+ * those are usually opposites. */
+static ftl_status reclaim_block(ftl_dev *ftl, uint32_t victim,
+                                uint64_t *copied_out)
 {
-    uint32_t victim = pick_victim(ftl);
-    if (victim == FTL_NO_BLOCK)
-        return FTL_ERR_NO_SPACE;
-
     uint32_t written = nand_next_page(ftl->nand, victim);
+    uint64_t copied = 0;
 
     for (uint32_t p = 0; p < written; p++) {
         uint32_t ppa = ppa_of(ftl, victim, p);
@@ -419,6 +457,7 @@ static ftl_status gc_reclaim_one(ftl_dev *ftl)
 
         remap(ftl, oob.lpn, new_ppa);
         ftl->gc_pages_copied++;
+        copied++;
         /* host_writes is deliberately not touched: the host did not ask for
          * this. That asymmetry is what makes write amplification a number
          * worth reporting. */
@@ -439,6 +478,64 @@ static ftl_status gc_reclaim_one(ftl_dev *ftl)
 
     ftl->block_live[victim] = 0;
     ftl->gc_blocks_reclaimed++;
+    if (copied_out != NULL)
+        *copied_out = copied;
+    return FTL_OK;
+}
+
+/* Reclaim the block collection would choose. */
+static ftl_status gc_reclaim_one(ftl_dev *ftl)
+{
+    uint32_t victim = pick_victim(ftl);
+    if (victim == FTL_NO_BLOCK)
+        return FTL_ERR_NO_SPACE;
+    return reclaim_block(ftl, victim, NULL);
+}
+
+/* ---- static wear levelling ---------------------------------------------
+ *
+ * Dynamic levelling only ever touches blocks that something has already
+ * freed. A block full of data nobody rewrites is never freed, so it is never
+ * erased, and it sits at a low erase count forever while the rest of the
+ * drive ages around it. From the drive's point of view that block is wasted
+ * endurance.
+ *
+ * The fix is blunt: once the gap grows too wide, take the least-erased block
+ * that is in use, move its contents into the general rotation, and put the
+ * young block back in the free pool. The data was cold, so this is copying
+ * that no workload asked for and no collection policy would ever do. It is
+ * the price of not letting a quarter of the drive die early.
+ */
+static ftl_status wear_level_once(ftl_dev *ftl)
+{
+    uint32_t youngest = FTL_NO_BLOCK;
+    uint32_t fewest = UINT32_MAX;
+    uint32_t most = 0;
+
+    for (uint32_t b = 0; b < ftl->nand->num_blocks; b++) {
+        if (nand_is_bad(ftl->nand, b))
+            continue;
+        uint32_t e = nand_erase_count(ftl->nand, b);
+        if (e > most)
+            most = e;
+        /* Only blocks holding data can be migrated. A free block is already
+         * available and the open block is still being filled. */
+        if (block_is_candidate(ftl, b) && e < fewest) {
+            fewest = e;
+            youngest = b;
+        }
+    }
+
+    if (youngest == FTL_NO_BLOCK || most - fewest <= ftl->wl_threshold)
+        return FTL_OK;                    /* wear is even enough; do nothing */
+
+    uint64_t copied = 0;
+    ftl_status st = reclaim_block(ftl, youngest, &copied);
+    if (st != FTL_OK)
+        return st;
+
+    ftl->wl_migrations++;
+    ftl->wl_pages_copied += copied;
     return FTL_OK;
 }
 
@@ -451,6 +548,12 @@ ftl_status ftl_gc(ftl_dev *ftl, uint32_t want_free)
 
     ftl->gc_running = 1;
     ftl_status st = FTL_OK;
+
+    /* Levelling gets one chance per collection round. Tying it to collection
+     * rather than to a timer means it happens exactly as often as the drive
+     * is actually being written to. */
+    if (ftl->wl_policy == WL_STATIC)
+        (void)wear_level_once(ftl);
 
     /* Bounded by the number of blocks: even in the worst case every block
      * gets considered once, so this cannot spin. */
@@ -651,6 +754,55 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
 
 /* ---- reporting ---------------------------------------------------------- */
 
+uint32_t ftl_erase_spread(const ftl_dev *ftl, uint32_t *out_min,
+                          uint32_t *out_max)
+{
+    if (ftl == NULL || ftl->nand == NULL || ftl->nand->num_blocks == 0) {
+        if (out_min) *out_min = 0;
+        if (out_max) *out_max = 0;
+        return 0;
+    }
+
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (uint32_t b = 0; b < ftl->nand->num_blocks; b++) {
+        uint32_t e = nand_erase_count(ftl->nand, b);
+        if (e < lo) lo = e;
+        if (e > hi) hi = e;
+    }
+    if (out_min) *out_min = lo;
+    if (out_max) *out_max = hi;
+    return hi - lo;
+}
+
+double ftl_erase_stddev(const ftl_dev *ftl)
+{
+    if (ftl == NULL || ftl->nand == NULL || ftl->nand->num_blocks == 0)
+        return 0.0;
+
+    uint32_t n = ftl->nand->num_blocks;
+    double sum = 0.0;
+    for (uint32_t b = 0; b < n; b++)
+        sum += (double)nand_erase_count(ftl->nand, b);
+    double mean = sum / (double)n;
+
+    double var = 0.0;
+    for (uint32_t b = 0; b < n; b++) {
+        double d = (double)nand_erase_count(ftl->nand, b) - mean;
+        var += d * d;
+    }
+    return sqrt(var / (double)n);
+}
+
+const char *ftl_wl_policy_name(ftl_wl_policy p)
+{
+    switch (p) {
+    case WL_NONE:    return "none";
+    case WL_DYNAMIC: return "dynamic";
+    case WL_STATIC:  return "static";
+    }
+    return "unknown";
+}
+
 const char *ftl_gc_policy_name(ftl_gc_policy p)
 {
     switch (p) {
@@ -711,4 +863,14 @@ void ftl_stats_print(const ftl_dev *ftl, FILE *out)
                 (double)ftl->gc_pages_copied /
                     (double)ftl->gc_blocks_reclaimed,
                 ppb);
+
+    uint32_t emin, emax;
+    uint32_t spread = ftl_erase_spread(ftl, &emin, &emax);
+    fprintf(out, "  wear   : policy=%s threshold=%u migrations=%llu "
+                 "cold pages moved=%llu\n",
+            ftl_wl_policy_name(ftl->wl_policy), ftl->wl_threshold,
+            (unsigned long long)ftl->wl_migrations,
+            (unsigned long long)ftl->wl_pages_copied);
+    fprintf(out, "           erase count %u..%u, spread %u, stddev %.2f\n",
+            emin, emax, spread, ftl_erase_stddev(ftl));
 }

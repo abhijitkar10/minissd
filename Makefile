@@ -15,6 +15,7 @@ WARN     = -Wall -Wextra -Werror -Wshadow -Wconversion -Wpointer-arith \
 OPT     ?= -O2 -g
 INC      = -Iinclude -Itests
 CFLAGS   = $(CSTD) $(WARN) $(OPT) $(INC)
+LDLIBS   = -lm
 
 BUILD    = build
 SRC      = $(wildcard src/*.c)
@@ -38,10 +39,10 @@ $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/test_%: tests/test_%.c $(OBJ) | $(BUILD)
-	$(CC) $(CFLAGS) $< $(OBJ) -o $@
+	$(CC) $(CFLAGS) $< $(OBJ) -o $@ $(LDLIBS)
 
 $(BUILD)/%: tools/%.c $(OBJ) | $(BUILD)
-	$(CC) $(CFLAGS) $< $(OBJ) -o $@
+	$(CC) $(CFLAGS) $< $(OBJ) -o $@ $(LDLIBS)
 
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do \

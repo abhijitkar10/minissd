@@ -4,6 +4,51 @@ What was built, when, and what it measured. Newest entry at the top.
 
 ---
 
+## 2026-08-23 — Phase 4: wear levelling
+
+**Built:** `WL_NONE` / `WL_DYNAMIC` / `WL_STATIC` policies, `ftl_set_wl()`,
+`ftl_erase_spread()`, `ftl_erase_stddev()`, `tools/demo_wl.c`. Split
+`gc_reclaim_one` into `pick_victim` + `reclaim_block` so collection and
+levelling share the copy path.
+
+**What it does:** dynamic levelling opens the least-erased free block instead
+of the most recently freed one. Static levelling additionally forces a
+migration when the erase-count gap exceeds a threshold (default 16): it
+reclaims the least-erased block still holding data, evicting cold data into
+the rotation.
+
+**Measured** (16 MiB drive, 14% OP, skewed workload — 90% of writes into 10%
+of addresses):
+
+| policy | erase min/max | spread | stddev | WAF | total copied | cold moved | unworn blocks |
+|---|---|---|---|---|---|---|---|
+| none | 0/34 | 34 | 8.04 | 3.963 | 167,609 | 0 | 3 |
+| dynamic | 0/29 | 29 | 7.25 | 3.972 | 168,121 | 0 | 1 |
+| static | 10/26 | 16 | 5.23 | 3.990 | 169,153 | 78,964 | 0 |
+
+Lifetime — host writes before the first block died (endurance 60):
+
+| policy | host writes | relative |
+|---|---|---|
+| none | 130,246 | 1.00x |
+| dynamic | 167,783 | 1.29x |
+| static | 189,383 | **1.45x** |
+
+- **45% more drive life.** That is the headline, not the spread.
+- Static moved 78,964 cold pages but total copying rose under 1%: the work
+  substitutes for collection work rather than adding to it. Only true because
+  the workload is skewed enough to have real cold data.
+- Dynamic is nearly free and does most of the work (29% of the 45%).
+
+**Design decisions:** see `DESIGN_DECISIONS.md` entries 28–33.
+
+**Untuned:** the static threshold of 16 was picked, not swept. Say so.
+
+**Next:** phase 5, the NVMe front end — submission and completion queues,
+doorbells, PRP descriptors.
+
+---
+
 ## 2026-08-23 — Phase 3: garbage collection
 
 **Built:** `ftl_gc()`, three victim policies, `ftl_set_gc()`, `tools/demo_gc.c`.
