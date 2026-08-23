@@ -19,7 +19,7 @@ the code print.** Run `make test`, look at the output, then talk.
 > policy and watch write amplification move.
 
 *(Two of the three layers are built. Say what is done, not what is planned —
-"I'm on phase 3 of 7, garbage collection" is a perfectly good answer, and it
+"I'm on phase 4 of 7, wear levelling" is a perfectly good answer, and it
 invites the follow-up you actually want.)*
 
 ---
@@ -179,14 +179,127 @@ reality — and that is precisely what `ftl_check()` is there to catch.
 
 ---
 
+## Phase 3 questions
+
+### "What write amplification did you measure?"
+
+On a 64 MiB drive, filled once and then rewritten at random addresses three
+times over, with greedy victim selection:
+
+| over-provisioning | write amplification |
+|---|---|
+| 7%  | 7.99 |
+| 14% | 3.80 |
+| 28% | 1.92 |
+
+So spare capacity is the dominant lever. A fifth of the advertised size buys
+back four times the amplification.
+
+I also compared victim policies at 7%: greedy 8.0, FIFO 9.1, random 11.5.
+Greedy wins, but the gap between policies is much smaller than the gap
+between over-provisioning settings — which is the more useful thing to know.
+
+### "Why does more spare capacity help so much?"
+
+Because it changes how empty the emptiest block is. Collection reclaims a
+block by copying out whatever is still live in it, so a block of 64 pages
+holding L live pages yields 64 − L usable pages for L pages of work. The
+implied amplification is 64 / (64 − L).
+
+With little spare capacity the drive runs close to full, so even the emptiest
+block is nearly all live and L is large. With more spare capacity the same
+amount of dead data is spread over more blocks, so the emptiest one is much
+emptier and L is small. The relationship is not linear, which is why the
+curve is steep at the low end.
+
+### "You said your phase 2 predicted 5.8 and you measured 8.0. Which is
+wrong?"
+
+Neither. Phase 2 measured the emptiest block on a drive that had just filled
+up, so it predicted the cost of the *first* collection — the easiest one
+available. Steady state is worse, because once the easiest block is taken the
+next victim is fuller. The prediction was a lower bound and the measurement
+landed above it, which is what should happen. If the measurement had come out
+*better* than 5.8 I would have gone looking for a bug in my counting.
+
+### "Walk me through reclaiming one block."
+
+Pick the victim — with greedy, the block with the fewest live pages, skipping
+free blocks, the block currently being filled, and bad blocks. Walk its pages
+in order. Skip the dead ones; that is the space being won back. For each live
+one, read the page and its spare bytes, take the logical page number from
+those spare bytes, program the data into the block currently being filled,
+and repoint the mapping table. When nothing live is left, erase the block and
+put it on the free list.
+
+The spare bytes are what make this possible without a reverse mapping table
+in RAM. The logical page number was written next to the data when the page
+was programmed, so the collector can always ask a physical page what it is.
+
+### "When does collection run?"
+
+When a host write finds the free-block count at or below a threshold, which
+defaults to two. It has to run before there is nothing left, not after —
+collection needs a free block to copy live pages into, so waiting until the
+drive is out of blocks deadlocks it.
+
+Doing it on the write path like this is the simple version, and it is also
+what produces latency spikes: the unlucky write that triggers collection pays
+for all of it. Real firmware does this in the background between host
+commands. Measuring that tail is phase 6.
+
+### "Is your write amplification number trustworthy?"
+
+It is, and for a structural reason rather than a careful one. Host writes and
+collection copies go through the same function — the only place in the
+firmware that programs a page. So `flash_writes == host_writes +
+gc_pages_copied` holds by construction, and the test suite asserts that
+identity after every workload. If a page were ever programmed without being
+counted, that assertion would fail.
+
+I also only measure the steady state. The first pass over an empty drive
+cannot trigger collection at all, so including it would drag every number
+down and make the drive look better the shorter the test.
+
+### "What happens on a sequential write workload?"
+
+Nothing, which is the interesting part. Rewriting addresses in order kills
+whole blocks at a time, so greedy always finds a block with nothing live in
+it, copies zero pages, and just erases. Write amplification stays exactly
+1.0. That is measured, not assumed — there is a test for it.
+
+It is also why real SSDs are fast on sequential workloads and slow on random
+ones, and why my measurement uses random addresses. A benchmark that only
+wrote sequentially would report a drive with no garbage collection cost at
+all.
+
+### "What does TRIM buy you here?"
+
+A lot more than I expected. On the same workload, trimming every fourth
+operation instead of writing it took the pages copied from about 30,000 down
+to about 5,000. A page the firmware knows is dead is never moved again, so
+TRIM does not just free space — it stops the collector from carrying garbage
+around forever. That is why a filesystem that does not send TRIM makes an SSD
+slowly get slower.
+
+### "What is wrong with your collector right now?"
+
+It wears the drive unevenly. Greedy keeps reclaiming whichever blocks hold
+hot data, and never touches blocks holding cold data. After my measurement
+run some blocks had been erased 28 times and others had never been erased at
+all. Since blocks die after a fixed number of erases, that means part of the
+drive would wear out while the rest was nearly new. Fixing it is phase 4, and
+the fix costs write amplification — moving cold data is copying that no
+policy would otherwise do.
+
+---
+
 ## Questions to be ready for, but not yet answerable
 
 Do not bluff these. "That's the next phase" is a fine answer.
 
-- What garbage-collection victim policy did you use, and did it beat the 5.8
-  I predicted?
-- How much does wear levelling reduce the spread in erase counts, and what
-  does it cost in write amplification?
+- How much does wear levelling reduce the erase spread, and what does it cost
+  in write amplification?
 - How does the host actually submit a command over PCIe?
 - What are your p99 write latencies, and what causes the tail?
 - What happens if power is lost midway through a garbage-collection copy?

@@ -1,13 +1,12 @@
 /*
  * demo_fill.c — fill a drive until it gives up, and print what happened.
  *
- * Phase 2 has no garbage collection, so the drive dies the moment it runs
- * out of free blocks, even though a large share of it is dead pages that
- * could be reclaimed. This program measures exactly how large that share is,
- * at several over-provisioning settings.
+ * Collection is switched OFF here on purpose. This is the "before" number:
+ * with nothing reclaiming dead pages, the drive dies the moment it runs out
+ * of free blocks, even though a large share of it is dead pages that could
+ * be reused. This program measures exactly how large that share is.
  *
- * The last column is the point of the whole exercise. It is the space phase
- * 3 is going to win back.
+ * tools/demo_gc.c is the "after". Run both.
  */
 
 #include "ftl.h"
@@ -38,6 +37,13 @@ static int run_one(uint32_t op_percent, uint8_t *buf)
     }
     if (ftl_init(&ftl, &nand, op_percent) != FTL_OK) {
         fprintf(stderr, "ftl_init failed\n");
+        nand_free(&nand);
+        return 1;
+    }
+    /* A trigger of 0 means never collect. */
+    if (ftl_set_gc(&ftl, GC_GREEDY, 0) != FTL_OK) {
+        fprintf(stderr, "ftl_set_gc failed\n");
+        ftl_free(&ftl);
         nand_free(&nand);
         return 1;
     }
@@ -114,10 +120,9 @@ int main(void)
     if (buf == NULL)
         return 1;
 
-    printf("MiniSSD phase 2 - filling a %u MiB drive until it runs out\n\n",
+    printf("MiniSSD - filling a %u MiB drive with collection switched OFF\n\n",
            BLOCKS * PAGES * PGSIZE / (1024u * 1024u));
-    printf("  %u blocks x %u pages x %u B, no garbage collection yet\n\n",
-           BLOCKS, PAGES, PGSIZE);
+    printf("  %u blocks x %u pages x %u B\n\n", BLOCKS, PAGES, PGSIZE);
     printf("   OP    seq writes  overwrites       WAF   dead space  "
            "best vic  pred WAF  check\n");
     printf("  ----  ----------  ----------  --------  -----------  "
@@ -141,7 +146,8 @@ int main(void)
     printf("  instead of emptying any single block. So phase 3 will have to\n");
     printf("  copy live data to reclaim anything, and 'pred WAF' is the\n");
     printf("  amplification that implies for the very first collection.\n");
-    printf("  Phase 3's job is to beat that number, not just to work.\n");
+    printf("  Phase 3's job is to beat that number. Run 'make demo' and\n");
+    printf("  compare with the table from demo_gc, which has collection on.\n");
 
     free(buf);
     return rc;

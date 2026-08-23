@@ -60,13 +60,18 @@ ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent)
     ftl->num_logical_pages  = (uint32_t)logical_pages;
     ftl->num_physical_pages = (uint32_t)physical_pages;
 
-    ftl->l2p         = malloc((size_t)logical_pages * sizeof(uint32_t));
-    ftl->page_live   = calloc((size_t)physical_pages, sizeof(uint8_t));
-    ftl->block_live  = calloc(nand->num_blocks, sizeof(uint32_t));
-    ftl->free_blocks = malloc((size_t)nand->num_blocks * sizeof(uint32_t));
+    ftl->l2p          = malloc((size_t)logical_pages * sizeof(uint32_t));
+    ftl->page_live    = calloc((size_t)physical_pages, sizeof(uint8_t));
+    ftl->block_live   = calloc(nand->num_blocks, sizeof(uint32_t));
+    ftl->free_blocks  = malloc((size_t)nand->num_blocks * sizeof(uint32_t));
+    ftl->block_free   = calloc(nand->num_blocks, sizeof(uint8_t));
+    ftl->block_opened = calloc(nand->num_blocks, sizeof(uint64_t));
+    ftl->gc_buf       = malloc(nand->page_size);
 
     if (ftl->l2p == NULL || ftl->page_live == NULL ||
-        ftl->block_live == NULL || ftl->free_blocks == NULL) {
+        ftl->block_live == NULL || ftl->free_blocks == NULL ||
+        ftl->block_free == NULL || ftl->block_opened == NULL ||
+        ftl->gc_buf == NULL) {
         ftl_free(ftl);
         return FTL_ERR_NOMEM;
     }
@@ -85,10 +90,26 @@ ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent)
             continue;
         }
         ftl->free_blocks[ftl->free_count++] = blk;
+        ftl->block_free[blk] = 1;
     }
 
     ftl->open_block = FTL_NO_BLOCK;
     ftl->open_page  = 0;
+
+    ftl->gc_policy  = GC_GREEDY;
+    ftl->gc_trigger = 2;      /* one block to copy into, one in hand */
+    ftl->gc_rng     = 0x9E3779B97F4A7C15ull;
+    return FTL_OK;
+}
+
+ftl_status ftl_set_gc(ftl_dev *ftl, ftl_gc_policy policy, uint32_t trigger)
+{
+    if (ftl == NULL || trigger >= ftl->nand->num_blocks)
+        return FTL_ERR_BOUNDS;
+    if (policy != GC_GREEDY && policy != GC_FIFO && policy != GC_RANDOM)
+        return FTL_ERR_BOUNDS;
+    ftl->gc_policy  = policy;
+    ftl->gc_trigger = trigger;
     return FTL_OK;
 }
 
@@ -100,6 +121,9 @@ void ftl_free(ftl_dev *ftl)
     free(ftl->page_live);
     free(ftl->block_live);
     free(ftl->free_blocks);
+    free(ftl->block_free);
+    free(ftl->block_opened);
+    free(ftl->gc_buf);
     memset(ftl, 0, sizeof(*ftl));
 }
 
@@ -117,6 +141,7 @@ static ftl_status open_next_block(ftl_dev *ftl)
 {
     while (ftl->free_count > 0) {
         uint32_t blk = ftl->free_blocks[--ftl->free_count];
+        ftl->block_free[blk] = 0;
 
         if (nand_is_bad(ftl->nand, blk)) {
             ftl->bad_blocks_found++;
@@ -134,13 +159,15 @@ static ftl_status open_next_block(ftl_dev *ftl)
             }
         }
 
-        ftl->open_block = blk;
-        ftl->open_page  = 0;
+        ftl->open_block   = blk;
+        ftl->open_page    = 0;
+        ftl->block_opened[blk] = ftl->seq;   /* FIFO reads this */
         return FTL_OK;
     }
 
-    /* Out of blocks. Most of the drive may be dead pages that could be
-     * reclaimed — but reclaiming is garbage collection, which is phase 3. */
+    /* Out of blocks. If this happens outside garbage collection it means
+     * collection could not free enough; inside it, the drive is genuinely
+     * full of live data. */
     ftl->open_block = FTL_NO_BLOCK;
     return FTL_ERR_NO_SPACE;
 }
@@ -166,14 +193,20 @@ static void drop_mapping(ftl_dev *ftl, uint32_t lpn)
 
 /* ---- the host-facing operations ---------------------------------------- */
 
-ftl_status ftl_write(ftl_dev *ftl, uint32_t lpn, const void *buf)
+/* Program one page into the block currently being filled, opening a fresh
+ * block when the current one is full.
+ *
+ * Both callers land here: a host write, and garbage collection moving a live
+ * page out of a block it wants to erase. They are the same operation as far
+ * as the flash is concerned, and counting them separately is exactly how
+ * write amplification gets measured.
+ *
+ * The retry loop handles a block that turns bad under us. Nothing has been
+ * recorded at that point, so there is no bookkeeping to unwind.
+ */
+static ftl_status program_into_open(ftl_dev *ftl, uint32_t lpn,
+                                    const void *buf, uint32_t *out_ppa)
 {
-    if (ftl == NULL || ftl->l2p == NULL || lpn >= ftl->num_logical_pages)
-        return FTL_ERR_BOUNDS;
-
-    /* Retry loop: if the chip rejects the program because the block turned
-     * bad under us, retire that block and start a fresh one. Bounded by the
-     * number of blocks, so it cannot spin. */
     for (uint32_t attempt = 0; attempt <= ftl->nand->num_blocks; attempt++) {
 
         if (ftl->open_block == FTL_NO_BLOCK ||
@@ -196,37 +229,243 @@ ftl_status ftl_write(ftl_dev *ftl, uint32_t lpn, const void *buf)
         if (ns != NAND_OK) {
             ftl->last_nand = ns;
             if (ns == NAND_ERR_BAD_BLOCK) {
-                /* Abandon this block and try another. Nothing was written,
-                 * so no bookkeeping to undo. */
                 ftl->open_block = FTL_NO_BLOCK;
                 ftl->bad_blocks_found++;
                 continue;
             }
-            /* Anything else is a bug in this layer, not a worn-out chip:
-             * a bounds error, or programming out of order. */
+            /* Anything else is a bug in this layer, not a worn-out chip. */
             return FTL_ERR_FLASH;
         }
 
-        uint32_t ppa = ppa_of(ftl, blk, page);
-
-        /* Order matters. The new copy is on flash and readable before the
-         * old one is disowned, so there is no instant where the data exists
-         * nowhere. That is the same ordering real firmware needs to survive
-         * a power cut mid-write. */
-        drop_mapping(ftl, lpn);
-
-        ftl->l2p[lpn]        = ppa;
-        ftl->page_live[ppa]  = 1;
-        ftl->block_live[blk]++;
-        ftl->open_page       = page + 1;
+        *out_ppa = ppa_of(ftl, blk, page);
+        ftl->open_page = page + 1;
         ftl->seq++;
-
-        ftl->host_writes++;
         ftl->flash_writes++;
         return FTL_OK;
     }
 
     return FTL_ERR_NO_SPACE;
+}
+
+/* Point a logical page at a freshly programmed physical page, retiring
+ * whatever it pointed at before. */
+static void remap(ftl_dev *ftl, uint32_t lpn, uint32_t ppa)
+{
+    drop_mapping(ftl, lpn);
+    ftl->l2p[lpn]       = ppa;
+    ftl->page_live[ppa] = 1;
+    ftl->block_live[ppa_block(ftl, ppa)]++;
+}
+
+ftl_status ftl_write(ftl_dev *ftl, uint32_t lpn, const void *buf)
+{
+    if (ftl == NULL || ftl->l2p == NULL || lpn >= ftl->num_logical_pages)
+        return FTL_ERR_BOUNDS;
+
+    /* Collect before writing, not after failing. Waiting until there is no
+     * space left would mean the write that triggers collection also has to
+     * wait for it, and there would be no free block to copy live pages into.
+     * A real drive does this in the background for the same reason. */
+    if (ftl->gc_trigger > 0 && ftl->free_count <= ftl->gc_trigger &&
+        !ftl->gc_running)
+        (void)ftl_gc(ftl, ftl->gc_trigger + 1);
+
+    uint32_t ppa;
+    ftl_status st = program_into_open(ftl, lpn, buf, &ppa);
+    if (st != FTL_OK)
+        return st;
+
+    /* Order matters. The new copy is on flash and readable before the old one
+     * is disowned, so there is no instant where the data exists nowhere. That
+     * is the same ordering real firmware needs to survive a power cut. */
+    remap(ftl, lpn, ppa);
+
+    ftl->host_writes++;
+    return FTL_OK;
+}
+
+/* ---- garbage collection ------------------------------------------------
+ *
+ * A dead page cannot be reused on its own, because flash only erases whole
+ * blocks. So reclaiming space means picking a block, moving whatever is
+ * still live in it somewhere else, and erasing the lot.
+ *
+ * Those moves are the entire cost. A block of N pages holding L live ones
+ * yields N - L usable pages for L page-programs of work, so the write
+ * amplification that implies is N / (N - L). Everything else in this section
+ * is in service of keeping L small.
+ */
+
+/* Cheap, repeatable pseudo-randomness for GC_RANDOM. Using the C library's
+ * rand() would make results depend on whatever else called srand(). */
+static uint32_t gc_rand(ftl_dev *ftl)
+{
+    uint64_t x = ftl->gc_rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    ftl->gc_rng = x;
+    return (uint32_t)(x >> 32);
+}
+
+static int block_is_candidate(const ftl_dev *ftl, uint32_t blk)
+{
+    /* Free blocks hold nothing, the open block is still being filled, and a
+     * bad block can never be erased again. */
+    return !ftl->block_free[blk]
+        && blk != ftl->open_block
+        && !nand_is_bad(ftl->nand, blk);
+}
+
+/* Choose the block to sacrifice. Returns FTL_NO_BLOCK if there is nothing
+ * that could be reclaimed. */
+static uint32_t pick_victim(ftl_dev *ftl)
+{
+    uint32_t ppb   = ftl->nand->pages_per_block;
+    uint32_t best  = FTL_NO_BLOCK;
+    uint32_t emptiest = FTL_NO_BLOCK;
+    uint32_t fewest_live = UINT32_MAX;
+    uint64_t oldest = UINT64_MAX;
+    uint32_t seen = 0;
+
+    for (uint32_t b = 0; b < ftl->nand->num_blocks; b++) {
+        if (!block_is_candidate(ftl, b))
+            continue;
+        seen++;
+
+        /* Tracked for every policy, because it is also the escape hatch
+         * below when a policy picks a block that is entirely live. */
+        if (ftl->block_live[b] < fewest_live) {
+            fewest_live = ftl->block_live[b];
+            emptiest = b;
+        }
+
+        switch (ftl->gc_policy) {
+        case GC_GREEDY:
+            best = emptiest;
+            break;
+        case GC_FIFO:
+            if (ftl->block_opened[b] < oldest) {
+                oldest = ftl->block_opened[b];
+                best = b;
+            }
+            break;
+        case GC_RANDOM:
+            /* Reservoir sampling: keep each candidate with probability
+             * 1/seen, which leaves every candidate equally likely without
+             * needing to know how many there are up front. */
+            if (gc_rand(ftl) % seen == 0)
+                best = b;
+            break;
+        }
+    }
+
+    if (best == FTL_NO_BLOCK)
+        return FTL_NO_BLOCK;
+
+    /* Reclaiming a block that is entirely live gains nothing: every page
+     * gets copied and the block comes back exactly as full as it was. FIFO
+     * and RANDOM can both walk into this. Fall back to the emptiest block,
+     * and count it, because a policy that needs rescuing often is a policy
+     * that is not working. */
+    if (ftl->block_live[best] == ppb && emptiest != best &&
+        ftl->block_live[emptiest] < ppb) {
+        ftl->gc_fallbacks++;
+        best = emptiest;
+    }
+    if (ftl->block_live[best] == ppb)
+        return FTL_NO_BLOCK;   /* the drive really is full of live data */
+
+    return best;
+}
+
+/* Reclaim exactly one block. */
+static ftl_status gc_reclaim_one(ftl_dev *ftl)
+{
+    uint32_t victim = pick_victim(ftl);
+    if (victim == FTL_NO_BLOCK)
+        return FTL_ERR_NO_SPACE;
+
+    uint32_t written = nand_next_page(ftl->nand, victim);
+
+    for (uint32_t p = 0; p < written; p++) {
+        uint32_t ppa = ppa_of(ftl, victim, p);
+
+        if (!ftl->page_live[ppa]) {
+            ftl->gc_pages_free++;      /* dead: reclaimed for free */
+            continue;
+        }
+
+        ftl_oob oob;
+        nand_status ns = nand_read(ftl->nand, victim, p, ftl->gc_buf, &oob);
+        if (ns != NAND_OK) {
+            ftl->last_nand = ns;
+            return FTL_ERR_FLASH;
+        }
+        ftl->flash_reads++;
+
+        /* The spare bytes say which logical page this is. That is the only
+         * reason a physical page can be moved without a reverse table in
+         * RAM — and it is the same mechanism phase 7 will use to rebuild the
+         * mapping after a power cut. */
+        if (oob.magic != FTL_OOB_MAGIC || oob.lpn >= ftl->num_logical_pages ||
+            ftl->l2p[oob.lpn] != ppa)
+            return FTL_ERR_FLASH;      /* live mark and mapping disagree */
+
+        uint32_t new_ppa;
+        ftl_status st = program_into_open(ftl, oob.lpn, ftl->gc_buf, &new_ppa);
+        if (st != FTL_OK)
+            return st;
+
+        remap(ftl, oob.lpn, new_ppa);
+        ftl->gc_pages_copied++;
+        /* host_writes is deliberately not touched: the host did not ask for
+         * this. That asymmetry is what makes write amplification a number
+         * worth reporting. */
+    }
+
+    /* Everything live has been moved, so the block can go. */
+    nand_status ns = nand_erase(ftl->nand, victim);
+    if (ns == NAND_OK) {
+        ftl->free_blocks[ftl->free_count++] = victim;
+        ftl->block_free[victim] = 1;
+    } else {
+        /* NAND_ERR_WORN_OUT means the erase worked but the block has used up
+         * its rated life. Either way it is retired, and the drive quietly
+         * loses that much capacity. */
+        ftl->last_nand = ns;
+        ftl->bad_blocks_found++;
+    }
+
+    ftl->block_live[victim] = 0;
+    ftl->gc_blocks_reclaimed++;
+    return FTL_OK;
+}
+
+ftl_status ftl_gc(ftl_dev *ftl, uint32_t want_free)
+{
+    if (ftl == NULL || ftl->l2p == NULL)
+        return FTL_ERR_BOUNDS;
+    if (ftl->gc_running)
+        return FTL_OK;            /* already collecting; do not recurse */
+
+    ftl->gc_running = 1;
+    ftl_status st = FTL_OK;
+
+    /* Bounded by the number of blocks: even in the worst case every block
+     * gets considered once, so this cannot spin. */
+    for (uint32_t round = 0;
+         ftl->free_count < want_free && round < ftl->nand->num_blocks;
+         round++) {
+        st = gc_reclaim_one(ftl);
+        if (st != FTL_OK)
+            break;
+    }
+
+    ftl->gc_running = 0;
+    if (st == FTL_OK && ftl->free_count < want_free)
+        return FTL_ERR_NO_SPACE;
+    return st;
 }
 
 ftl_status ftl_read(ftl_dev *ftl, uint32_t lpn, void *buf)
@@ -364,8 +603,18 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
         bad++;
     }
 
-    /* A block must appear at most once on the free list, and must not be the
-     * block currently being filled. */
+    /* A block must appear at most once on the free list, must not be the
+     * block currently being filled, and must be genuinely empty and erased.
+     * A free block holding live data would silently destroy it. */
+    uint32_t flagged = 0;
+    for (uint32_t b = 0; b < ftl->nand->num_blocks; b++)
+        if (ftl->block_free[b]) flagged++;
+    if (flagged != ftl->free_count) {
+        fprintf(out, "  %u blocks flagged free but the list holds %u\n",
+                flagged, ftl->free_count);
+        bad++;
+    }
+
     for (uint32_t i = 0; i < ftl->free_count; i++) {
         uint32_t blk = ftl->free_blocks[i];
         if (blk >= ftl->nand->num_blocks) {
@@ -373,8 +622,21 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
             bad++;
             continue;
         }
+        if (!ftl->block_free[blk]) {
+            fprintf(out, "  block %u is on the free list but not flagged\n", blk);
+            bad++;
+        }
         if (blk == ftl->open_block) {
             fprintf(out, "  block %u is both open and free\n", blk);
+            bad++;
+        }
+        if (ftl->block_live[blk] != 0) {
+            fprintf(out, "  free block %u still holds %u live pages\n",
+                    blk, ftl->block_live[blk]);
+            bad++;
+        }
+        if (nand_next_page(ftl->nand, blk) != 0) {
+            fprintf(out, "  free block %u is not erased\n", blk);
             bad++;
         }
         for (uint32_t j = i + 1; j < ftl->free_count; j++)
@@ -388,6 +650,16 @@ int ftl_check(const ftl_dev *ftl, FILE *out)
 }
 
 /* ---- reporting ---------------------------------------------------------- */
+
+const char *ftl_gc_policy_name(ftl_gc_policy p)
+{
+    switch (p) {
+    case GC_GREEDY: return "greedy";
+    case GC_FIFO:   return "fifo";
+    case GC_RANDOM: return "random";
+    }
+    return "unknown";
+}
 
 const char *ftl_strerror(ftl_status st)
 {
@@ -426,4 +698,17 @@ void ftl_stats_print(const ftl_dev *ftl, FILE *out)
             ftl->open_page, ppb);
     fprintf(out, "  dead   : %llu pages discarded, %u bad blocks\n",
             (unsigned long long)ftl->discarded_pages, ftl->bad_blocks_found);
+    fprintf(out, "  gc     : policy=%s trigger=%u blocks=%llu "
+                 "copied=%llu free=%llu fallbacks=%llu\n",
+            ftl_gc_policy_name(ftl->gc_policy), ftl->gc_trigger,
+            (unsigned long long)ftl->gc_blocks_reclaimed,
+            (unsigned long long)ftl->gc_pages_copied,
+            (unsigned long long)ftl->gc_pages_free,
+            (unsigned long long)ftl->gc_fallbacks);
+    if (ftl->gc_blocks_reclaimed > 0)
+        fprintf(out, "           %.1f live pages copied per block reclaimed "
+                     "(of %u)\n",
+                (double)ftl->gc_pages_copied /
+                    (double)ftl->gc_blocks_reclaimed,
+                ppb);
 }

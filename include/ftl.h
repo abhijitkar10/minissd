@@ -23,9 +23,11 @@
  * is the right one, because it is the version whose behaviour you can
  * predict exactly.
  *
- * What this layer does NOT do yet: reclaim dead pages. Once the free blocks
- * run out it returns FTL_ERR_NO_SPACE, even though most of the drive may be
- * dead pages. Fixing that is garbage collection, phase 3.
+ * Dead pages are reclaimed by garbage collection (see ftl_gc below). A page
+ * cannot be erased on its own, so reclaiming means picking a block, copying
+ * whatever is still live in it somewhere else, and erasing the whole thing.
+ * Those copies are writes the host never asked for, which is where write
+ * amplification above 1.0 comes from.
  */
 
 #ifndef MINISSD_FTL_H
@@ -54,6 +56,28 @@ typedef struct {
     uint64_t seq;
 } ftl_oob;
 
+/* How garbage collection chooses which block to sacrifice.
+ *
+ * The choice is the entire content of the policy, and it is measurable, so
+ * all three are implemented and compared rather than argued about.
+ *
+ *   GREEDY  the block with the fewest live pages. Least copying per block
+ *           reclaimed, so the best write amplification. Costs a scan of the
+ *           per-block counters, and it ignores how old the data is, so cold
+ *           data can sit in one block forever and never get its erase count
+ *           raised. That becomes phase 4's problem.
+ *   FIFO    the block written longest ago. No scan needed, spreads erases
+ *           naturally, but happily reclaims a block that is still almost
+ *           entirely live.
+ *   RANDOM  a uniformly random used block. The honest baseline: any policy
+ *           that cannot beat coin-flipping is not a policy.
+ */
+typedef enum {
+    GC_GREEDY = 0,
+    GC_FIFO,
+    GC_RANDOM
+} ftl_gc_policy;
+
 typedef enum {
     FTL_OK = 0,
     FTL_ERR_BOUNDS,     /* logical page number past the drive's capacity */
@@ -79,9 +103,16 @@ typedef struct {
     uint8_t  *page_live;
     uint32_t *block_live;
 
-    /* Free blocks, as a stack. Phase 4 replaces the pick policy. */
+    /* Free blocks, as a stack. Phase 4 replaces the pick policy.
+     * block_free[b] mirrors membership so the victim scan and the
+     * consistency check do not have to search the list. */
     uint32_t *free_blocks;
+    uint8_t  *block_free;
     uint32_t  free_count;
+
+    /* The write sequence number in force when each block was opened. Only
+     * the FIFO victim policy reads it. */
+    uint64_t *block_opened;
 
     /* The one block currently being filled, and how far into it we are.
      * Flash forces sequential programming inside a block, so a plain write
@@ -100,6 +131,18 @@ typedef struct {
     uint64_t  discarded_pages;  /* pages that went dead due to overwrite/trim */
     uint32_t  bad_blocks_found;
 
+    /* Garbage collection. */
+    ftl_gc_policy gc_policy;
+    uint32_t  gc_trigger;         /* collect when free blocks drop to this */
+    int       gc_running;         /* guards against re-entering collection */
+    uint64_t  gc_rng;             /* private RNG, so GC_RANDOM is repeatable */
+
+    uint64_t  gc_blocks_reclaimed;
+    uint64_t  gc_pages_copied;    /* live pages moved; the cost of collecting */
+    uint64_t  gc_pages_free;      /* dead pages reclaimed without copying */
+    uint64_t  gc_fallbacks;       /* times a policy picked a fully-live block */
+    uint8_t  *gc_buf;             /* one page of scratch, for moving data */
+
     nand_status last_nand;      /* last chip error, for diagnosis */
 } ftl_dev;
 
@@ -112,6 +155,15 @@ typedef struct {
  * At least one block is always held back, otherwise there would be nowhere
  * to write. */
 ftl_status ftl_init(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent);
+
+/* Choose the victim policy and when collection kicks in.
+ *
+ * trigger is the number of free blocks at or below which a host write
+ * collects first. The default is 2 — one block to copy live pages into, one
+ * still in hand. A trigger of 0 disables collection entirely, which is how
+ * the phase-2 behaviour stays testable and how the "before" column of any
+ * measurement gets produced. */
+ftl_status ftl_set_gc(ftl_dev *ftl, ftl_gc_policy policy, uint32_t trigger);
 
 void ftl_free(ftl_dev *ftl);
 
@@ -128,6 +180,14 @@ ftl_status ftl_read(ftl_dev *ftl, uint32_t lpn, void *buf);
  * collection. */
 ftl_status ftl_trim(ftl_dev *ftl, uint32_t lpn);
 
+/* Reclaim blocks until at least want_free are free, or until no further
+ * progress is possible. Host writes call this automatically; it is public so
+ * that tests and measurement tools can force collection at a known moment.
+ *
+ * Returns FTL_OK if the target was reached, FTL_ERR_NO_SPACE if the drive is
+ * so full that no block can be reclaimed for a net gain. */
+ftl_status ftl_gc(ftl_dev *ftl, uint32_t want_free);
+
 /* Write amplification: flash page programs divided by host page writes.
  * 1.0 means the drive wrote exactly what it was asked to. Returns 0 before
  * the first write. */
@@ -142,6 +202,7 @@ double ftl_utilisation(const ftl_dev *ftl);
  * a mapping bug at the moment it happens rather than three operations later. */
 int ftl_check(const ftl_dev *ftl, FILE *out);
 
+const char *ftl_gc_policy_name(ftl_gc_policy p);
 const char *ftl_strerror(ftl_status st);
 void ftl_stats_print(const ftl_dev *ftl, FILE *out);
 

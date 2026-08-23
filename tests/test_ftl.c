@@ -48,6 +48,75 @@ static void pattern(uint8_t *buf, size_t len, uint32_t seed)
         }                                                                     \
     } while (0)
 
+
+/* ---- a repeatable workload, for comparing policies fairly ---------------
+ *
+ * Every run sees the identical stream of addresses, so the only thing that
+ * differs between two runs is the thing being tested. Without that, a
+ * comparison of collection policies measures the random number generator.
+ */
+
+#define W_BLOCKS   64u
+#define W_PAGES    16u
+#define W_PGSIZE   64u
+#define W_ENDUR 100000u    /* effectively infinite: wear-out is phase 4 */
+
+typedef struct {
+    double   waf;
+    uint64_t copied;
+    uint64_t reclaimed;
+    uint64_t erases;
+    uint32_t logical;
+    int      violations;
+} run_result;
+
+/* Fill the drive once, then rewrite `rewrites` randomly chosen addresses.
+ * If trim_share is n > 0, every nth address is trimmed instead of written. */
+static int run_workload(ftl_gc_policy pol, uint32_t op, uint32_t rewrites,
+                        uint32_t trim_share, run_result *out)
+{
+    nand_dev nand;
+    ftl_dev  ftl;
+    uint8_t  buf[W_PGSIZE];
+
+    if (nand_init(&nand, W_BLOCKS, W_PAGES, W_PGSIZE, W_ENDUR) != NAND_OK)
+        return 0;
+    if (ftl_init(&ftl, &nand, op) != FTL_OK) { nand_free(&nand); return 0; }
+    if (ftl_set_gc(&ftl, pol, 2) != FTL_OK)  { goto fail; }
+
+    for (uint32_t lpn = 0; lpn < ftl.num_logical_pages; lpn++) {
+        pattern(buf, sizeof buf, lpn);
+        if (ftl_write(&ftl, lpn, buf) != FTL_OK) goto fail;
+    }
+
+    srand(11);                       /* identical address stream every run */
+    for (uint32_t i = 0; i < rewrites; i++) {
+        uint32_t lpn = (uint32_t)rand() % ftl.num_logical_pages;
+        if (trim_share > 0 && i % trim_share == 0) {
+            if (ftl_trim(&ftl, lpn) != FTL_OK) goto fail;
+        } else {
+            pattern(buf, sizeof buf, 100000u + i);
+            if (ftl_write(&ftl, lpn, buf) != FTL_OK) goto fail;
+        }
+    }
+
+    out->waf        = ftl_waf(&ftl);
+    out->copied     = ftl.gc_pages_copied;
+    out->reclaimed  = ftl.gc_blocks_reclaimed;
+    out->erases     = nand.stat_erases;
+    out->logical    = ftl.num_logical_pages;
+    out->violations = ftl_check(&ftl, stdout);
+
+    ftl_free(&ftl);
+    nand_free(&nand);
+    return 1;
+
+fail:
+    ftl_free(&ftl);
+    nand_free(&nand);
+    return 0;
+}
+
 int main(void)
 {
     nand_dev nand;
@@ -161,12 +230,13 @@ int main(void)
     CHECK_CONSISTENT(&ftl);
 
     /* ------------------------------------------------------------------ */
-    TEST_CASE("the drive runs out of space even though it is full of garbage");
-    /* This is the whole reason phase 3 exists, so it gets asserted, not
-     * assumed. The drive is now full of live data. Rewriting one address
-     * over and over cannot free anything, because a dead page can only be
-     * reclaimed by erasing the block around it. So each rewrite eats a fresh
-     * page until the last one is gone. */
+    TEST_CASE("with collection off, the drive dies full of unreachable garbage");
+    /* This is the behaviour phase 3 exists to fix, kept as a regression test
+     * and as the "before" number. With collection disabled, rewriting one
+     * address over and over frees nothing: a dead page is only reusable once
+     * the whole block around it is erased. So each rewrite eats a fresh page
+     * until the last one is gone. */
+    CHECK_FTL(ftl_set_gc(&ftl, GC_GREEDY, 0), FTL_OK);   /* 0 = never collect */
     uint32_t spare_pages = T_PHYSICAL - T_LOGICAL;   /* 32 */
     for (uint32_t i = 0; i < spare_pages; i++) {
         pattern(wbuf, sizeof wbuf, 5000 + i);
@@ -203,8 +273,192 @@ int main(void)
     CHECK(memcmp(wbuf, rbuf, sizeof wbuf) == 0);
     CHECK_CONSISTENT(&ftl);
 
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("switching collection on revives the same drive");
+    /* Nothing about the drive changed except that reclaiming is now allowed.
+     * The space was there the whole time. */
+    CHECK_FTL(ftl_set_gc(&ftl, GC_GREEDY, 2), FTL_OK);
+    uint64_t writes_at_death = ftl.host_writes;
+    for (uint32_t i = 0; i < 200; i++) {
+        pattern(wbuf, sizeof wbuf, 7000 + i);
+        CHECK_FTL(ftl_write(&ftl, i % T_LOGICAL, wbuf), FTL_OK);
+    }
+    CHECK(ftl.host_writes == writes_at_death + 200);
+    CHECK(ftl.gc_blocks_reclaimed > 0);
+    CHECK(nand.stat_erases == ftl.gc_blocks_reclaimed);
+    CHECK_CONSISTENT(&ftl);
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("rewriting in order costs nothing to collect");
+    /* Those 200 writes marched straight through the address space, so they
+     * killed whole blocks at a time. Greedy always found a block with
+     * nothing live in it, copied nothing, and erased it. Write amplification
+     * never moved off 1.0.
+     *
+     * This is not a quirk of the test. It is why sequential workloads are
+     * easy on an SSD and random ones are not, and it is the reason the
+     * measurement in tools/demo_gc.c uses random addresses. */
+    CHECK(ftl.gc_pages_copied == 0);
+    CHECK(ftl.gc_pages_free > 0);
+    CHECK(ftl_waf(&ftl) == 1.0);
+    printf("   %llu blocks reclaimed, %llu dead pages, 0 copies, WAF %.3f\n",
+           (unsigned long long)ftl.gc_blocks_reclaimed,
+           (unsigned long long)ftl.gc_pages_free, ftl_waf(&ftl));
+
     ftl_free(&ftl);
     nand_free(&nand);
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("rewriting at random forces copying, and WAF climbs above 1.0");
+    /* Same drive, same number of writes, addresses chosen at random. Now no
+     * block ever empties on its own, so every reclaim has to move live data
+     * out of the way first. Those moves are the write amplification. */
+    CHECK_STATUS(nand_init(&nand, T_BLOCKS, T_PAGES, T_PGSIZE, T_ENDUR),
+                 NAND_OK);
+    CHECK_FTL(ftl_init(&ftl, &nand, T_OP), FTL_OK);
+    for (uint32_t lpn = 0; lpn < T_LOGICAL; lpn++) {
+        pattern(wbuf, sizeof wbuf, lpn);
+        CHECK_FTL(ftl_write(&ftl, lpn, wbuf), FTL_OK);
+    }
+    srand(3);
+    for (uint32_t i = 0; i < 400; i++) {
+        pattern(wbuf, sizeof wbuf, 8000 + i);
+        CHECK_FTL(ftl_write(&ftl, (uint32_t)rand() % T_LOGICAL, wbuf), FTL_OK);
+    }
+    CHECK(ftl.gc_pages_copied > 0);
+    CHECK(ftl_waf(&ftl) > 1.0);
+
+    /* Every flash write is either the host's or a collection copy. Nothing
+     * else programs a page, so this identity must hold exactly. It is what
+     * makes the WAF number trustworthy rather than merely plausible. */
+    CHECK(ftl.flash_writes == ftl.host_writes + ftl.gc_pages_copied);
+    CHECK_CONSISTENT(&ftl);
+    printf("   WAF %.3f: %llu host writes, %llu pages copied, "
+           "%.1f live per block reclaimed\n",
+           ftl_waf(&ftl), (unsigned long long)ftl.host_writes,
+           (unsigned long long)ftl.gc_pages_copied,
+           (double)ftl.gc_pages_copied / (double)ftl.gc_blocks_reclaimed);
+
+    ftl_free(&ftl);
+    nand_free(&nand);
+
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("greedy really does pick the emptiest block");
+    /* Built by hand so the right answer is known in advance, rather than
+     * inferred from a statistic. */
+    CHECK_STATUS(nand_init(&nand, T_BLOCKS, T_PAGES, T_PGSIZE, T_ENDUR),
+                 NAND_OK);
+    CHECK_FTL(ftl_init(&ftl, &nand, T_OP), FTL_OK);
+    /* Stop the fill part-way through block 11, so the block being filled has
+     * room left. Otherwise collection has to open a fresh block to copy
+     * into, which consumes a free block, which makes it collect again — and
+     * then more than one block gets reclaimed and the test is measuring two
+     * things at once. */
+    for (uint32_t lpn = 0; lpn < 90; lpn++) {
+        pattern(wbuf, sizeof wbuf, lpn);
+        CHECK_FTL(ftl_write(&ftl, lpn, wbuf), FTL_OK);
+    }
+    CHECK(ftl.open_block == 11);
+    CHECK(ftl.open_page == 2);
+
+    /* The fill was sequential, so logical page N sits in block N/8. Empty
+     * most of block 3 and a little of block 5. Block 11 is emptier still,
+     * but it is the block being filled, so it is not a candidate. */
+    for (uint32_t i = 0; i < 6; i++)
+        CHECK_FTL(ftl_trim(&ftl, 3 * T_PAGES + i), FTL_OK);
+    for (uint32_t i = 0; i < 2; i++)
+        CHECK_FTL(ftl_trim(&ftl, 5 * T_PAGES + i), FTL_OK);
+    CHECK(ftl.block_live[3] == 2);
+    CHECK(ftl.block_live[5] == 6);
+
+    uint32_t free_before = ftl.free_count;
+    CHECK_FTL(ftl_gc(&ftl, free_before + 1), FTL_OK);
+
+    CHECK(nand_erase_count(&nand, 3) == 1);      /* block 3 was the victim */
+    CHECK(nand_erase_count(&nand, 5) == 0);      /* block 5 was not */
+    CHECK(ftl.block_free[3] == 1);
+    CHECK(ftl.block_live[3] == 0);
+    CHECK(ftl.gc_pages_copied == 2);             /* only the two live pages */
+    CHECK(ftl.gc_blocks_reclaimed == 1);
+    CHECK(ftl.free_count == free_before + 1);
+    CHECK_CONSISTENT(&ftl);
+
+    /* The two pages that were moved must still read back correctly. */
+    for (uint32_t i = 6; i < T_PAGES; i++) {
+        uint32_t lpn = 3 * T_PAGES + i;
+        pattern(wbuf, sizeof wbuf, lpn);
+        CHECK_FTL(ftl_read(&ftl, lpn, rbuf), FTL_OK);
+        CHECK(memcmp(wbuf, rbuf, sizeof wbuf) == 0);
+        CHECK(ftl.l2p[lpn] / T_PAGES != 3);       /* they left block 3 */
+    }
+    ftl_free(&ftl);
+    nand_free(&nand);
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("greedy beats fifo and random on the same workload");
+    /* The claim "greedy is the best policy" is testable, so it gets tested
+     * rather than asserted in a comment. Identical drive, identical address
+     * stream, only the victim choice differs. */
+    {
+        run_result greedy, fifo, rnd;
+        CHECK(run_workload(GC_GREEDY, 14, 8000, 0, &greedy) == 1);
+        CHECK(run_workload(GC_FIFO,   14, 8000, 0, &fifo)   == 1);
+        CHECK(run_workload(GC_RANDOM, 14, 8000, 0, &rnd)    == 1);
+
+        CHECK(greedy.violations == 0);
+        CHECK(fifo.violations   == 0);
+        CHECK(rnd.violations    == 0);
+
+        printf("   policy   WAF    pages copied   blocks erased\n");
+        printf("   greedy  %.3f       %8llu        %8llu\n", greedy.waf,
+               (unsigned long long)greedy.copied,
+               (unsigned long long)greedy.erases);
+        printf("   fifo    %.3f       %8llu        %8llu\n", fifo.waf,
+               (unsigned long long)fifo.copied,
+               (unsigned long long)fifo.erases);
+        printf("   random  %.3f       %8llu        %8llu\n", rnd.waf,
+               (unsigned long long)rnd.copied,
+               (unsigned long long)rnd.erases);
+
+        CHECK(greedy.waf < fifo.waf);
+        CHECK(greedy.waf < rnd.waf);
+        CHECK(greedy.copied < fifo.copied);
+        CHECK(greedy.copied < rnd.copied);
+    }
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("more spare capacity means less copying");
+    {
+        run_result op7, op14, op28;
+        CHECK(run_workload(GC_GREEDY,  7, 8000, 0, &op7)  == 1);
+        CHECK(run_workload(GC_GREEDY, 14, 8000, 0, &op14) == 1);
+        CHECK(run_workload(GC_GREEDY, 28, 8000, 0, &op28) == 1);
+
+        printf("   OP  7%%: WAF %.3f    OP 14%%: WAF %.3f    OP 28%%: WAF %.3f\n",
+               op7.waf, op14.waf, op28.waf);
+
+        /* The curve has to go the right way, and it has to be steep. This is
+         * the project's headline result, so it is a test, not a chart. */
+        CHECK(op7.waf > op14.waf);
+        CHECK(op14.waf > op28.waf);
+    }
+
+    /* ------------------------------------------------------------------ */
+    TEST_CASE("trim earns its keep: fewer pages copied");
+    /* A page the firmware knows is dead is never moved again. Same workload,
+     * same addresses; one run trims every fourth operation instead of
+     * writing it. */
+    {
+        run_result plain, trimmed;
+        CHECK(run_workload(GC_GREEDY, 14, 8000, 0, &plain)   == 1);
+        CHECK(run_workload(GC_GREEDY, 14, 8000, 4, &trimmed) == 1);
+        printf("   without trim: %llu pages copied;  with trim: %llu\n",
+               (unsigned long long)plain.copied,
+               (unsigned long long)trimmed.copied);
+        CHECK(trimmed.copied < plain.copied);
+        CHECK(trimmed.violations == 0);
+    }
 
     /* ------------------------------------------------------------------ */
     TEST_CASE("bad blocks are skipped and cost capacity, not correctness");

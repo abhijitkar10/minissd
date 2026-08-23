@@ -4,6 +4,43 @@ What was built, when, and what it measured. Newest entry at the top.
 
 ---
 
+## 2026-08-23 — Phase 3: garbage collection
+
+**Built:** `ftl_gc()`, three victim policies, `ftl_set_gc()`, `tools/demo_gc.c`.
+`ftl_write` and collection now share one `program_into_open()` path.
+
+**What it does:** when free blocks drop to the trigger (default 2), a host
+write collects first. The collector picks a victim, walks its pages, skips
+the dead ones, moves the live ones — taking each page's logical number from
+its spare bytes — then erases the block and returns it to the free list. A
+trigger of 0 disables collection, which keeps the phase-2 behaviour as a
+regression test and as the "before" column.
+
+**Measured** (64 MiB drive, filled once then rewritten at random three times
+over, steady state only):
+
+| policy | 7% OP | 14% OP | 28% OP |
+|---|---|---|---|
+| greedy | 7.99 | 3.80 | 1.92 |
+| fifo   | 9.09 | 4.03 | 1.98 |
+| random | 11.54 | 6.11 | 3.09 |
+
+- Over-provisioning is the dominant lever; victim policy is secondary.
+- Phase 2 predicted 5.82 for the *first* collection at 7% OP. Steady state
+  measured 7.99, which is the right direction — the first victim is the
+  easiest one.
+- Sequential rewrites cost nothing: greedy finds fully-dead blocks and copies
+  zero pages, WAF stays exactly 1.000. Tested.
+- TRIM every fourth operation cut pages copied from 29,825 to 5,008.
+- Erase spread after the run: 0 to 28. Nothing levels wear yet — phase 4.
+
+**Design decisions:** see `DESIGN_DECISIONS.md` entries 20–27.
+
+**Next:** phase 4, wear levelling. Target: shrink that 0–28 spread, and
+report honestly what it costs in write amplification.
+
+---
+
 ## 2026-08-23 — Phase 2: page-mapped Flash Translation Layer
 
 **Built:** `include/ftl.h`, `src/ftl.c` (~330 lines), `tests/test_ftl.c`,

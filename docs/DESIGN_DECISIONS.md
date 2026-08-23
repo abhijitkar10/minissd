@@ -257,3 +257,117 @@ sequence number costs 8 bytes that are already there and unused, and it is
 what tells phase 7 which of two copies of the same logical page is newer.
 Writing it from phase 2 means the recovery phase has real data to recover
 from, rather than needing the whole project rewritten first.
+
+---
+
+## Phase 3 — garbage collection
+
+### 20. Three victim policies, not one
+
+**Decided:** implement greedy, FIFO and random, and compare them on identical
+workloads.
+
+**Alternatives:** implement greedy alone, since it is known to be the best of
+the three.
+
+**Why:** "greedy is best" is a measurable claim, and measuring it costs about
+thirty lines. Random in particular is the honest baseline — a policy that
+cannot beat coin-flipping is not a policy. The numbers also turned out to be
+more interesting than expected: greedy beats random by a wide margin (8.0
+against 11.5 write amplification at 7% over-provisioning) but beats FIFO only
+narrowly, and all three are dwarfed by the effect of over-provisioning.
+Knowing which lever matters more is worth more than knowing that greedy wins.
+
+### 21. Collect before writing, not after failing
+
+**Decided:** a host write checks the free-block count first and collects if it
+is at or below the trigger.
+
+**Alternatives:** write until it fails with no space, then collect and retry.
+
+**Why:** collection needs somewhere to put the live pages it moves. If you
+wait until there are no free blocks, there is nowhere to copy to and the
+drive deadlocks. The trigger defaults to 2 — one block to copy into and one
+still in hand. Real drives collect in the background for the same reason,
+plus one more: doing it on the critical path is what produces the latency
+spikes that phase 6 will measure.
+
+### 22. A trigger of 0 disables collection entirely
+
+**Decided:** `ftl_set_gc(ftl, policy, 0)` means never collect.
+
+**Alternatives:** a separate boolean, or delete the phase-2 behaviour once
+phase 3 works.
+
+**Why:** every measurement needs a "before" column. With collection off, the
+drive behaves exactly as it did in phase 2, which keeps that behaviour as a
+live regression test rather than a paragraph in a changelog. `demo_fill`
+still produces the no-collection numbers this way.
+
+### 23. Garbage collection and host writes share one code path
+
+**Decided:** both go through `program_into_open()`, which owns the write
+pointer, the open block, the spare bytes and the bad-block retry.
+
+**Alternatives:** a separate copy path for collection.
+
+**Why:** they are the same operation as far as the flash is concerned, and
+two paths would drift. It also makes the accounting exact: every page program
+on the drive passes through one function, so `flash_writes == host_writes +
+gc_pages_copied` holds by construction. The test asserts that identity, which
+is what makes the write-amplification number trustworthy rather than merely
+plausible.
+
+### 24. The logical page number comes from the spare bytes, not a reverse table
+
+**Decided:** when collection moves a page, it reads the LPN out of that page's
+out-of-band area.
+
+**Alternatives:** keep a physical-to-logical table in RAM alongside the
+logical-to-physical one.
+
+**Why:** a reverse table would double the largest structure in the firmware,
+and the information is already on the flash, written at no extra cost when
+the page was programmed. It is also the exact mechanism phase 7 needs for
+power-loss recovery, so building collection on it means that phase inherits a
+path that has already been exercised millions of times by the tests.
+
+The code still cross-checks: if the spare bytes say LPN 42 but the mapping
+table does not point LPN 42 at this page, that is a corrupted invariant and
+collection refuses to continue rather than moving data to the wrong place.
+
+### 25. A fallback when a policy picks a fully-live block
+
+**Decided:** if the chosen victim has no dead pages at all, collect the
+emptiest block instead and count the rescue.
+
+**Alternatives:** let it happen, or let the drive report no space.
+
+**Why:** reclaiming a block that is entirely live gains nothing — every page
+is copied and the block comes back exactly as full. FIFO and random can both
+walk into that, and without a guard the collector spins. Counting the
+fallbacks matters as much as having them: a policy that needs rescuing often
+is a policy that is not working, and the counter says so.
+
+### 26. Collection has its own random number generator
+
+**Decided:** a small xorshift generator inside `ftl_dev`, seeded at init.
+
+**Alternatives:** use the C library's `rand()`.
+
+**Why:** `rand()` is global state. A test or workload generator that calls
+`srand()` would silently change what the random victim policy does, so two
+runs meant to be identical would not be. Owning the generator makes the
+policy repeatable no matter what the caller does.
+
+### 27. Only the steady state is measured
+
+**Decided:** `demo_gc` records the counters after the first full fill and
+reports write amplification for the rewrite phase alone.
+
+**Alternatives:** report write amplification over the whole run.
+
+**Why:** the first fill writes to an empty drive, so nothing is dead and
+nothing can be collected — it is a free ride at exactly 1.0. Including it
+would drag every number down and make the drive look better the shorter the
+test. Steady state is what a drive actually lives in.

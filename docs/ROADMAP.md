@@ -34,7 +34,7 @@ target phase 3 has to beat.
 
 ---
 
-### Phase 3 — garbage collection ⬜
+### Phase 3 — garbage collection ✅
 
 When free blocks run low, pick a victim block, copy its still-live pages into
 the open block, then erase the victim and return it to the free list.
@@ -45,15 +45,13 @@ pages, because that is the least copying per block reclaimed.
 Add an **over-provisioning** knob: the drive has more physical blocks than it
 advertises. More spare capacity means emptier victims and less copying.
 
-**Ends with:** the project's headline graph — write amplification plotted
-against over-provisioning, on a random-write workload. Expect a steep curve.
+**Ended with:** greedy write amplification of 7.99 at 7% over-provisioning,
+3.80 at 14%, 1.92 at 28%. Greedy beat FIFO beat random at every setting, but
+by much less than over-provisioning moved the number.
 
-Phase 2 already predicts where it should land: 5.82 at 7% over-provisioning,
-3.56 at 14%, 1.94 at 28%. Those come from the emptiest block on a full drive,
-so they are the *best case* for a single collection. Steady-state greedy
-collection will be somewhat worse, because after the easiest block is taken
-the next victim is fuller. If your measured numbers come out far better than
-these, something is wrong — most likely you are not counting the copies.
+Phase 2 predicted 5.82 for the first collection at 7%. Steady state measured
+7.99, above the prediction, which is correct — the first victim is the
+easiest one available and every later one is fuller.
 
 ---
 
@@ -70,6 +68,12 @@ can join the rotation (static).
 **Ends with:** max-minus-min erase count across blocks, measured before and
 after. Also the cost — static wear levelling makes write amplification worse,
 and you should be able to say by how much.
+
+The "before" number already exists. After phase 3's measurement run the erase
+counts ranged from 0 to 28 under greedy: some blocks had been erased
+twenty-eight times and others never once. Greedy is the worst offender
+precisely because it is good at its job — it keeps returning to whichever
+blocks hold hot data.
 
 ---
 

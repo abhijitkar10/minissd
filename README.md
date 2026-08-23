@@ -6,8 +6,8 @@ It models a NAND flash chip, the firmware that manages it (the Flash
 Translation Layer), and the NVMe interface a computer uses to talk to it.
 No hardware needed. No external libraries. It runs on a laptop.
 
-**Status:** Phases 1 and 2 of 7 complete — the NAND flash model and the
-Flash Translation Layer.
+**Status:** Phases 1–3 of 7 complete — the NAND flash model, the Flash
+Translation Layer, and garbage collection.
 
 ---
 
@@ -76,36 +76,66 @@ It also implements TRIM (the host saying "I don't need this address any
 more"), tracks how many pages in each block are still live, skips bad blocks,
 and reports **write amplification** — flash writes divided by host writes.
 
-There is no garbage collection yet, so once the free blocks run out the drive
-returns `FTL_ERR_NO_SPACE` even though much of it is dead pages. That is
-phase 3's problem, and phase 2 measures exactly how big it is:
+With collection switched off — `make demo` still runs that case — the drive
+dies the moment free blocks run out, at 7% over-provisioning with only 6.6%
+of its pages dead but unreachable.
+
+### Phase 3 — garbage collection
+
+A dead page cannot be erased on its own, so reclaiming means picking a block,
+moving whatever is still live in it somewhere else, and erasing the whole
+thing. Those moves are writes the host never asked for. That is where write
+amplification above 1.0 comes from, and it is the number this phase exists to
+measure.
+
+Three victim policies are implemented, because "greedy is best" is a
+measurable claim and not a comment:
 
 ```
-   OP    seq writes  overwrites       WAF   dead space  best vic  pred WAF
-    7%       15296        1088     1.000        6.6%        53      5.82
-   14%       14144        2240     1.000       13.7%       46      3.56
-   28%       11840        4544     1.000       27.7%       31      1.94
+  policy     OP  host writes  pages copied    erases      WAF   erase min/max
+  greedy     7%       45888       320893      5717    7.993       0/28
+  greedy    14%       42432       118586      2484    3.795       0/13
+  greedy    28%       35520        32678       998    1.920       0/5
+
+  fifo       7%       45888       371454      6507    9.095       0/27
+  fifo      14%       42432       128750      2643    4.034       0/11
+  fifo      28%       35520        34802      1031    1.980       0/5
+
+  random     7%       45888       483773      8262   11.542       0/45
+  random    14%       42432       216897      4020    6.112       0/25
+  random    28%       35520        74227      1647    3.090       0/14
 ```
 
-Read that last column carefully. At 7% over-provisioning the emptiest block
-on the drive still holds 53 live pages out of 64. To reclaim it, a collector
-would have to copy those 53 elsewhere — so it gains 11 usable pages for 64
-pages of work. That is a write amplification of 5.8. At 28% over-provisioning
-the same collector pays 1.9.
+Two things fall out of that table.
 
-That curve is the central trade-off in SSD firmware, and this phase predicts
-it before a single line of garbage collection is written. Phase 3's job is to
-beat those numbers.
+**Spare capacity is the biggest lever by far.** Going from 7% to 28%
+over-provisioning costs a fifth of the advertised size and takes write
+amplification from 8.0 down to 1.9. That is the trade a vendor is making when
+they build a 960 GB drive out of 1024 GB of flash.
+
+**Victim choice is the second lever, and a smaller one.** Greedy beats FIFO
+beats random at every setting, but the spread between policies is narrower
+than the spread between over-provisioning settings.
+
+One more result worth knowing: rewriting addresses *in order* costs nothing
+to collect at all. Sequential rewrites kill whole blocks at a time, so greedy
+always finds a block with nothing live in it and copies zero pages. WAF stays
+exactly 1.0. That is why the measurement above uses random addresses, and why
+real SSDs are fast on sequential workloads and slow on random ones.
+
+The `erase min/max` column is phase 4's problem. Nothing yet tries to wear
+blocks evenly, and some blocks have been erased 28 times while others have
+never been erased at all.
 
 ## Build and run
 
 ```bash
 make test     # build and run both test suites
-make demo     # fill a 64 MiB drive until it runs out, print the table above
+make demo     # run the measurement tools, print the tables above
 make asan     # tests again, under AddressSanitizer and UBSan
 ```
 
-1,155 checks pass, clean under both gcc and clang with
+2,855 checks pass, clean under both gcc and clang with
 `-Wall -Wextra -Werror -Wconversion`, and clean under sanitizers.
 
 ## Layout
@@ -118,7 +148,8 @@ src/ftl.c          the page-mapped FTL
 tests/test_nand.c  one test per flash rule
 tests/test_ftl.c   mapping tests, plus randomised read-back verification
 tests/test.h       a small test framework
-tools/demo_fill.c  fills a drive to exhaustion and prints the numbers
+tools/demo_fill.c  fills a drive with collection off - the "before" numbers
+tools/demo_gc.c    measures what collection costs - the "after" numbers
 docs/ROADMAP.md    the seven phases
 docs/DESIGN_DECISIONS.md   every choice, its alternatives, and why
 docs/INTERVIEW.md  questions this project invites, and the answers
@@ -129,7 +160,7 @@ docs/BUILD_LOG.md  what was built when
 
 1. ✅ NAND flash model
 2. ✅ Page-mapped FTL — the translation table and the write path
-3. ⬜ Garbage collection — measure write amplification
+3. ✅ Garbage collection — measure write amplification
 4. ⬜ Wear levelling — measure erase spread
 5. ⬜ NVMe front end — command queues, doorbells, PRP descriptors
 6. ⬜ Workload generator and metrics — IOPS, p99 latency, WAF
