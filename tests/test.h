@@ -42,6 +42,21 @@ static const char *current_case = "(none)";
         }                                                                   \
     } while (0)
 
+/* Same idea for FTL status codes. The two enums are separate types, so they
+ * get separate macros rather than one that silently converts between them. */
+#define CHECK_FTL(got, want)                                                \
+    do {                                                                    \
+        ftl_status g_ = (got), w_ = (want);                                 \
+        tests_run++;                                                        \
+        if (g_ != w_) {                                                     \
+            tests_failed++;                                                 \
+            printf("   FAIL  %s:%d  in %s\n"                                \
+                   "         got  '%s'\n         want '%s'\n",              \
+                   __FILE__, __LINE__, current_case,                        \
+                   ftl_strerror(g_), ftl_strerror(w_));                     \
+        }                                                                   \
+    } while (0)
+
 #define TEST_REPORT()                                                       \
     do {                                                                    \
         printf("\n%s: %d checks, %d failed\n",                              \

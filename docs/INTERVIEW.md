@@ -18,9 +18,9 @@ the code print.** Run `make test`, look at the output, then talk.
 > measurement: I can change over-provisioning or the garbage-collection
 > policy and watch write amplification move.
 
-*(Right now only the first layer is built. Say what is done, not what is
-planned — "I'm on phase 2 of 7" is a perfectly good answer, and it invites
-the follow-up you actually want.)*
+*(Two of the three layers are built. Say what is done, not what is planned —
+"I'm on phase 3 of 7, garbage collection" is a perfectly good answer, and it
+invites the follow-up you actually want.)*
 
 ---
 
@@ -95,12 +95,98 @@ flash. That cache is phase 6 here.
 
 ---
 
+## Phase 2 questions
+
+### "Walk me through what happens when the host overwrites a page."
+
+The firmware does not touch the old page, because it cannot — flash has no
+overwrite. It programs the new data into the next free physical page, then
+marks the old physical page dead and repoints the mapping table at the new
+one. The host sees an overwrite; physically the data moved and left a corpse
+behind.
+
+The order matters. I program and confirm the new copy *before* disowning the
+old one, so there is no instant where the data exists nowhere. If the program
+fails because the block just went bad, the old copy is still live and still
+mapped, and the write simply retries in a different block.
+
+### "Your drive runs out of space when only 6.6% of it is dead. Why?"
+
+Because a dead page cannot be reused on its own. The only way to make it
+writable again is to erase the whole block around it, and that block still
+holds live data belonging to other addresses. So the firmware fills every
+free block, and then it is stuck — the space is there, it is just not
+reachable. Reclaiming it is garbage collection, and the cost of doing so is
+what phase 3 measures.
+
+### "What write amplification did you measure?"
+
+Exactly 1.0, and that is the correct answer for this phase — nothing is ever
+copied yet, so every host write costs exactly one flash program. The
+interesting number is what happens when garbage collection starts, and I can
+predict that from the data I already have.
+
+At 7% over-provisioning, when the drive runs out, the emptiest block still
+holds 53 live pages out of 64. To reclaim it a collector has to copy those 53
+somewhere else, so it does 64 pages of work to gain 11 usable pages. That is
+an amplification of about 5.8. At 28% over-provisioning the emptiest block
+holds 31, so the same collector pays about 1.9.
+
+That gap is the whole reason drives ship with spare capacity, and my
+measurement tool prints both numbers before garbage collection exists.
+
+### "How big is your mapping table, and what breaks at scale?"
+
+Four bytes per logical page. At 4 KB pages that is 1 GB of table per terabyte
+of drive, which no controller has as DRAM. Real firmware either maps at block
+granularity — 64 times smaller but much slower for random writes — or keeps a
+demand-paged cache of hot entries in RAM with the rest stored on flash. I
+chose page mapping deliberately, because it is predictable, and the memory
+problem is its own phase rather than something hidden by a cleverer scheme.
+
+### "What is TRIM and why did you bother implementing it?"
+
+TRIM is the host telling the drive "I no longer need this address" — it is
+what a filesystem sends when you delete a file. Without it the firmware has
+no idea the data is garbage, so garbage collection dutifully copies dead data
+around forever. With it, the page is marked dead immediately and never
+copied again. It cost about fifteen lines, it does no flash work at all, and
+it directly improves the numbers phase 3 will produce.
+
+### "How do you know the mapping is right?"
+
+Two ways, and I need both.
+
+`ftl_check()` walks every structure and checks them against each other. The
+mapping table, the live-page marks, the per-block counters and the free list
+are four representations of the same truth, so any bug makes two of them
+disagree. It prints the disagreement — "block 17's counter says 4 live,
+really 5" — instead of leaving me with corrupted data three operations later.
+
+Then there is a shadow model. A plain array remembers what each logical page
+*should* contain. Random writes, trims and reads run until the drive fills
+up, then every single address is verified against the shadow. That is the
+test that would catch an off-by-one in the mapping, which is the bug class
+that matters most here.
+
+### "Why track live-page counts incrementally instead of computing them?"
+
+Garbage collection picks its victim by live-page count and runs constantly.
+Computing it would mean scanning the drive for every decision, which would
+dominate everything else. So the counters are updated on each write and trim.
+The risk with incremental counters is drift — they slowly stop matching
+reality — and that is precisely what `ftl_check()` is there to catch.
+
+---
+
 ## Questions to be ready for, but not yet answerable
 
 Do not bluff these. "That's the next phase" is a fine answer.
 
-- What garbage-collection victim policy did you use, and what did it cost?
-- What write amplification did you measure, and at what over-provisioning?
-- How much does wear levelling reduce the spread in erase counts?
+- What garbage-collection victim policy did you use, and did it beat the 5.8
+  I predicted?
+- How much does wear levelling reduce the spread in erase counts, and what
+  does it cost in write amplification?
 - How does the host actually submit a command over PCIe?
+- What are your p99 write latencies, and what causes the tail?
 - What happens if power is lost midway through a garbage-collection copy?

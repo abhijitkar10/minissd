@@ -23,10 +23,13 @@ OBJ      = $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 TEST_SRC = $(wildcard tests/test_*.c)
 TEST_BIN = $(patsubst tests/%.c,$(BUILD)/%,$(TEST_SRC))
 
-.PHONY: all test asan clean
+TOOL_SRC = $(wildcard tools/*.c)
+TOOL_BIN = $(patsubst tools/%.c,$(BUILD)/%,$(TOOL_SRC))
+
+.PHONY: all test demo asan clean
 .DEFAULT_GOAL := all
 
-all: $(TEST_BIN)
+all: $(TEST_BIN) $(TOOL_BIN)
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -37,11 +40,18 @@ $(BUILD)/%.o: src/%.c | $(BUILD)
 $(BUILD)/test_%: tests/test_%.c $(OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) $< $(OBJ) -o $@
 
+$(BUILD)/%: tools/%.c $(OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) $< $(OBJ) -o $@
+
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do \
 		echo "==> $$t"; \
 		$$t || exit 1; \
 	done
+
+# Run the measurement programs.
+demo: $(TOOL_BIN)
+	@for t in $(TOOL_BIN); do echo; $$t || exit 1; done
 
 # Sanitizers catch the bugs that -Werror cannot: out-of-bounds access,
 # use-after-free, leaks, signed overflow. Slow, so not the default.

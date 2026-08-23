@@ -16,7 +16,7 @@ operation.
 
 ---
 
-### Phase 2 — page-mapped FTL ⬜
+### Phase 2 — page-mapped FTL ✅
 
 The translation table. An array mapping each logical page number to a
 physical page. A write picks the next free page, programs it, updates the
@@ -25,10 +25,12 @@ map, and marks the old physical page invalid. A read looks up the map.
 Also needed: a free-block list, one open block being filled, and a per-block
 count of how many of its pages are still live.
 
-**Ends with:** you can write and read any logical address, and write
-amplification is exactly 1.0 — until the drive fills up and there is no free
-block left, at which point it must fail cleanly. That failure is what phase 3
-fixes.
+**Ended with:** write amplification exactly 1.0, and the drive failing
+cleanly with `FTL_ERR_NO_SPACE` once free blocks run out. `make demo` shows
+that at 7% over-provisioning the drive dies with 6.6% of its pages dead and
+unreachable, and that the emptiest block still holds 53 live pages out of 64
+— implying a first-collection write amplification of 5.8. That number is the
+target phase 3 has to beat.
 
 ---
 
@@ -45,6 +47,13 @@ advertises. More spare capacity means emptier victims and less copying.
 
 **Ends with:** the project's headline graph — write amplification plotted
 against over-provisioning, on a random-write workload. Expect a steep curve.
+
+Phase 2 already predicts where it should land: 5.82 at 7% over-provisioning,
+3.56 at 14%, 1.94 at 28%. Those come from the emptiest block on a full drive,
+so they are the *best case* for a single collection. Steady-state greedy
+collection will be somewhat worse, because after the easiest block is taken
+the next victim is fuller. If your measured numbers come out far better than
+these, something is wrong — most likely you are not counting the copies.
 
 ---
 
