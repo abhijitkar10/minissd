@@ -1,0 +1,119 @@
+# Roadmap
+
+Seven phases. Each one is roughly a sitting, and each ends with something
+that runs and prints a number. Do not start the next phase until the current
+one's tests pass.
+
+---
+
+### Phase 1 — NAND flash model ✅
+
+The chip. Pages, blocks, program-once, block erase, sequential page order,
+wear-out, spare bytes, timing counters. `src/nand.c`, ~290 lines.
+
+**Ends with:** `make test` green, and the chip refusing every illegal
+operation.
+
+---
+
+### Phase 2 — page-mapped FTL ⬜
+
+The translation table. An array mapping each logical page number to a
+physical page. A write picks the next free page, programs it, updates the
+map, and marks the old physical page invalid. A read looks up the map.
+
+Also needed: a free-block list, one open block being filled, and a per-block
+count of how many of its pages are still live.
+
+**Ends with:** you can write and read any logical address, and write
+amplification is exactly 1.0 — until the drive fills up and there is no free
+block left, at which point it must fail cleanly. That failure is what phase 3
+fixes.
+
+---
+
+### Phase 3 — garbage collection ⬜
+
+When free blocks run low, pick a victim block, copy its still-live pages into
+the open block, then erase the victim and return it to the free list.
+
+Victim policy to start with: **greedy** — the block with the fewest live
+pages, because that is the least copying per block reclaimed.
+
+Add an **over-provisioning** knob: the drive has more physical blocks than it
+advertises. More spare capacity means emptier victims and less copying.
+
+**Ends with:** the project's headline graph — write amplification plotted
+against over-provisioning, on a random-write workload. Expect a steep curve.
+
+---
+
+### Phase 4 — wear levelling ⬜
+
+Blocks die after a fixed number of erases. Left alone, blocks holding
+frequently-changed data get erased constantly while blocks holding cold data
+are never touched, so part of the drive dies while the rest is nearly new.
+
+Two mechanisms: bias free-block selection toward the least-erased block
+(dynamic), and periodically move cold data out of a young block so that block
+can join the rotation (static).
+
+**Ends with:** max-minus-min erase count across blocks, measured before and
+after. Also the cost — static wear levelling makes write amplification worse,
+and you should be able to say by how much.
+
+---
+
+### Phase 5 — NVMe front end ⬜
+
+How the computer actually talks to the drive. A submission queue and a
+completion queue, both ring buffers in memory. The host writes a 64-byte
+command into the submission queue and rings a doorbell. The controller
+fetches it, executes it, and writes a completion entry with a phase bit
+flipped so the host knows the entry is new.
+
+Commands: Identify, Read (0x02), Write (0x01), Flush (0x00). Plus PRP
+entries, which are the descriptors saying where in host memory the data
+should be copied to or from.
+
+This is the "storage interface protocols via PCIe" part. PCIe is the wire
+underneath; the queue protocol is what you are implementing.
+
+**Ends with:** a host-side test that submits commands through the real queue
+path rather than calling the FTL directly.
+
+---
+
+### Phase 6 — workloads, metrics, and the memory optimisation ⬜
+
+A workload generator: sequential, uniform random, and Zipfian (a few hot
+addresses, many cold ones — closest to real life). A queue depth knob.
+
+Report IOPS, p50 and p99 latency, write amplification, and erase spread to
+a CSV file.
+
+Then the memory optimisation: a full page-mapped table needs about 1 GB of
+DRAM per terabyte, which no controller has. Replace it with a **demand-paged
+mapping cache** — hot entries in RAM, the rest stored on flash and faulted in
+on demand. Measure the hit rate and the DRAM saved, and be honest about the
+latency cost of a miss.
+
+**Ends with:** the numbers that fill the brackets in your resume bullets.
+
+---
+
+### Phase 7 — power-loss recovery ⬜ (stretch)
+
+Kill the process at a random moment and restart. The mapping table in RAM is
+gone. Rebuild it by scanning flash and reading the logical address from each
+page's spare bytes, using a periodic checkpoint plus a journal so the scan
+does not have to cover the whole drive.
+
+The hard case is a crash halfway through a garbage-collection copy, when the
+same logical address exists on two physical pages. Program order tells you
+which one is newer.
+
+**Ends with:** a torture test — random operations, random crash, restart,
+then verify every logical address still reads back what was last
+acknowledged. This is the test that would find real bugs, and the one worth
+talking about.
