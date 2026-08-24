@@ -139,6 +139,30 @@ nand_status nand_read(nand_dev *dev, uint32_t blk, uint32_t page,
     return NAND_OK;
 }
 
+nand_status nand_read_oob(nand_dev *dev, uint32_t blk, uint32_t page,
+                          void *oob)
+{
+    if (!page_in_range(dev, blk, page)) {
+        if (oob != NULL)
+            memset(oob, ERASED_BYTE, NAND_OOB_SIZE);
+        return NAND_ERR_BOUNDS;
+    }
+    if (dev->meta[blk].bad) {
+        if (oob != NULL)
+            memset(oob, ERASED_BYTE, NAND_OOB_SIZE);
+        return NAND_ERR_BAD_BLOCK;
+    }
+
+    /* No check on whether the page was programmed. An erased page reads as
+     * all ones and the caller is expected to recognise that for itself. */
+    if (oob != NULL)
+        memcpy(oob, page_oob(dev, blk, page), NAND_OOB_SIZE);
+
+    dev->stat_reads++;
+    dev->stat_busy_us += NAND_READ_OOB_US;
+    return NAND_OK;
+}
+
 nand_status nand_program(nand_dev *dev, uint32_t blk, uint32_t page,
                          const void *buf, const void *oob)
 {

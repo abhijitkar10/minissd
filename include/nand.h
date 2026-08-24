@@ -47,6 +47,7 @@
  * above can report latency without waiting in real time.
  */
 #define NAND_READ_US                50u
+#define NAND_READ_OOB_US            30u   /* spare area only: less to move */
 #define NAND_PROGRAM_US            500u
 #define NAND_ERASE_US             3000u
 
@@ -110,6 +111,21 @@ void nand_free(nand_dev *dev);
  * physically reads as. */
 nand_status nand_read(nand_dev *dev, uint32_t blk, uint32_t page,
                       void *buf, void *oob);
+
+/* Read only a page's spare bytes.
+ *
+ * This exists because it is what firmware doing power-loss recovery actually
+ * does: it walks the whole drive looking at metadata, and dragging the full
+ * page contents along would be pointless traffic. It is charged less
+ * simulated time than a full read for the same reason.
+ *
+ * It differs from nand_read in one important way. Reading an unprogrammed
+ * page here is not an error - it hands back 0xFF, which is what erased flash
+ * physically reads as, and returns NAND_OK. Firmware coming up after a crash
+ * has no idea which pages were written; finding out is the whole point of
+ * the scan, and it finds out exactly this way. */
+nand_status nand_read_oob(nand_dev *dev, uint32_t blk, uint32_t page,
+                          void *oob);
 
 /* Program (write) one page, together with its spare bytes. oob may be NULL,
  * in which case the spare area is left erased. */

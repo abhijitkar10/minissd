@@ -157,6 +157,45 @@ int main(void)
         }
 
     /* ------------------------------------------------------------------ */
+    TEST_CASE("spare bytes can be read on their own, written or not");
+    /* This is the primitive power-loss recovery is built on. Unlike a full
+     * read it must not refuse an unprogrammed page: firmware coming up after
+     * a crash does not know which pages were written, and reading 0xFF is
+     * how it finds out. */
+    {
+        nand_dev scan;
+        CHECK_STATUS(nand_init(&scan, 4, 4, T_PGSIZE, T_ENDUR), NAND_OK);
+
+        /* An erased page hands back all ones, and says nothing went wrong. */
+        memset(roob, 0x5A, sizeof roob);
+        CHECK_STATUS(nand_read_oob(&scan, 0, 0, roob), NAND_OK);
+        CHECK(is_all(roob, sizeof roob, 0xFF));
+
+        pattern(wbuf, sizeof wbuf, 3);
+        pattern(woob, sizeof woob, 8);
+        CHECK_STATUS(nand_program(&scan, 0, 0, wbuf, woob), NAND_OK);
+
+        memset(roob, 0, sizeof roob);
+        CHECK_STATUS(nand_read_oob(&scan, 0, 0, roob), NAND_OK);
+        CHECK(memcmp(woob, roob, sizeof woob) == 0);
+
+        /* Cheaper than a full read, because there is less to move. */
+        uint64_t before = scan.stat_busy_us;
+        CHECK_STATUS(nand_read_oob(&scan, 0, 0, roob), NAND_OK);
+        CHECK(scan.stat_busy_us - before == NAND_READ_OOB_US);
+        CHECK(NAND_READ_OOB_US < NAND_READ_US);
+
+        /* Bad blocks and addresses that do not exist are still refused. */
+        nand_mark_bad(&scan, 1);
+        CHECK_STATUS(nand_read_oob(&scan, 1, 0, roob), NAND_ERR_BAD_BLOCK);
+        CHECK(is_all(roob, sizeof roob, 0xFF));
+        CHECK_STATUS(nand_read_oob(&scan, 99, 0, roob), NAND_ERR_BOUNDS);
+        CHECK_STATUS(nand_read_oob(&scan, 0, 99, roob), NAND_ERR_BOUNDS);
+
+        nand_free(&scan);
+    }
+
+    /* ------------------------------------------------------------------ */
     TEST_CASE("counters and simulated busy time add up");
     uint64_t pages = nand_total_pages(&dev);
     CHECK(dev.stat_programs == pages);
