@@ -6,9 +6,9 @@ It models a NAND flash chip, the firmware that manages it (the Flash
 Translation Layer), and the NVMe interface a computer uses to talk to it.
 No hardware needed. No external libraries. It runs on a laptop.
 
-**Status:** Phases 1–6 of 7 complete — the NAND flash model, the Flash
+**Status:** All seven phases complete — the NAND flash model, the Flash
 Translation Layer, garbage collection, wear levelling, the NVMe front end,
-and the demand-paged mapping cache.
+the demand-paged mapping cache, and power-loss recovery.
 
 ---
 
@@ -288,6 +288,74 @@ The live-page bitmap is the next structure that would have to move. It is one
 bit per physical page, already 8× cheaper than the byte-per-page version this
 project started with, and still the largest thing left in RAM at 1 TB.
 
+### Phase 7 — power-loss recovery
+
+Everything the firmware knows lives in volatile memory: the mapping table,
+which pages are still live, which blocks are free, where it was writing. A
+power cut takes all of it. What survives is the flash.
+
+That is enough, because every page carries in its spare bytes the logical
+page number it holds and a sequence number saying when it was written.
+Recovery scans those and, for each logical page, keeps the physical copy with
+the highest sequence number. Everything else is garbage left behind by an
+overwrite — or by a garbage collection that did not get to finish.
+
+**That last part is why a crash during collection is not a special case.**
+The collector programs the new copy before it disowns the old one, so a crash
+in between leaves two copies of the same logical page on the flash. The
+sequence numbers say without ambiguity which one the host was promised.
+
+The contract being tested is the one a filesystem depends on: every
+*acknowledged* write survives. A write still in flight when the power went
+may or may not have landed, and either answer is correct.
+
+```
+   the drive held 13120 live logical pages when the power went
+   the scan read spare bytes from 16282 pages across 512 blocks
+   it found 16278 data pages, of which 3158 were stale copies
+   it cost 488.5 ms of flash time, and 0 of 13120 pages came back wrong
+```
+
+The torture test crashes a drive ten times in a row while it is full and
+actively collecting — 31,730 acknowledged writes, 1,943 blocks reclaimed
+across the run, nothing lost.
+
+One deliberate non-guarantee: **TRIM is advisory here.** `ftl_trim` writes
+nothing to the flash, so a crash resurrects the data. That is legal — NVMe
+lets a drive return the old contents of a deallocated block unless it has
+committed otherwise — and making it stick would turn a free operation into a
+page program. There is a test pinning the behaviour down rather than leaving
+it to chance.
+
+#### Why no shipping drive recovers this way
+
+The scan cost tracks how much has been written, not how big the drive is:
+pages are programmed in order within a block, so the first page with no
+metadata in its spare bytes ends that block.
+
+```
+   full  live pages  pages scanned  stale found  scan (ms)
+     10%        1312         6627         5000      198.8
+     50%        6560        11711         5000      351.3
+    100%       13120        16283         3159      488.5
+```
+
+Scaled up, that is fatal:
+
+```
+  capacity     pages to read    serial time   16 dies in parallel
+     128 GB       33554432          1007 s        62.9 s     1.0 min
+     512 GB      134217728          4027 s       251.7 s     4.2 min
+    1024 GB      268435456          8053 s       503.3 s     8.4 min
+    4096 GB     1073741824         32212 s      2013.3 s    33.6 min
+```
+
+Even reading 16 NAND dies at once, a full scan of a 1 TB drive takes about
+**eight minutes** — after every unclean shutdown, while the operating system
+waits. Real firmware writes a checkpoint of its state periodically and
+replays only what changed since. That is the obvious next thing to build, and
+the table above is the argument for it.
+
 ## Build and run
 
 ```bash
@@ -296,7 +364,7 @@ make demo     # run the measurement tools, print the tables above
 make asan     # tests again, under AddressSanitizer and UBSan
 ```
 
-3,898 checks pass, clean under both gcc and clang with
+18,763 checks pass, clean under both gcc and clang with
 `-Wall -Wextra -Werror -Wconversion`, and clean under sanitizers.
 
 ## Layout
@@ -314,12 +382,14 @@ tests/test_nand.c  one test per flash rule
 tests/test_ftl.c   mapping tests, plus randomised read-back verification
 tests/test_nvme.c  queue mechanics, DMA descriptors, command statuses
 tests/test_map.c   the mapping cache, and that it changes nothing visible
+tests/test_recover.c  crash it, bring it back, check nothing was lost
 tests/test.h       a small test framework
 tools/demo_fill.c  fills a drive with collection off - the "before" numbers
 tools/demo_gc.c    measures what collection costs - the "after" numbers
 tools/demo_wl.c    measures wear evenness and drive lifetime
 tools/demo_nvme.c  traces the protocol, then measures its overhead
 tools/demo_map.c   mapping DRAM, cache hit rates, latency percentiles
+tools/demo_recover.c  what a power cut costs to come back from
 docs/ROADMAP.md    the seven phases
 docs/DESIGN_DECISIONS.md   every choice, its alternatives, and why
 docs/INTERVIEW.md  questions this project invites, and the answers
@@ -334,6 +404,21 @@ docs/BUILD_LOG.md  what was built when
 4. ✅ Wear levelling — measure erase spread and drive lifetime
 5. ✅ NVMe front end — command queues, doorbells, PRP descriptors
 6. ✅ Mapping cache and metrics — DRAM, p99 latency, hit rates
-7. ⬜ Power-loss recovery — rebuild the map from OOB after a crash
+7. ✅ Power-loss recovery — rebuild the map from OOB after a crash
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for what each phase involves.
+
+## What is deliberately not done
+
+Stated plainly, because a project that claims to be finished usually is not:
+
+- **No recovery checkpoint.** Coming back from a power cut reads the whole
+  drive. Fine at 8 MiB, about eight minutes at 1 TB. Measured above.
+- **Map compaction is not amortised.** When the map log fills, one unlucky
+  command copies the entire live table and pays about 300 ms for it.
+- **TRIM does not survive a crash.** Legal, but a real drive that advertises
+  deallocated-block behaviour would have to write a record.
+- **Two tuning knobs were picked, not swept**: the static wear-levelling
+  threshold (16) and the map region sizing (4× the table).
+- **One die, no parallelism.** Real controllers interleave across channels
+  and dies; every latency here is a single-die number.

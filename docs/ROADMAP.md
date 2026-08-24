@@ -4,6 +4,8 @@ Seven phases. Each one is roughly a sitting, and each ends with something
 that runs and prints a number. Do not start the next phase until the current
 one's tests pass.
 
+**All seven are done.** What remains is listed at the bottom.
+
 ---
 
 ### Phase 1 — NAND flash model ✅
@@ -130,7 +132,7 @@ fix after phase 7.
 
 ---
 
-### Phase 7 — power-loss recovery ⬜ (stretch)
+### Phase 7 — power-loss recovery ✅
 
 Kill the process at a random moment and restart. The mapping table in RAM is
 gone. Rebuild it by scanning flash and reading the logical address from each
@@ -141,7 +143,38 @@ The hard case is a crash halfway through a garbage-collection copy, when the
 same logical address exists on two physical pages. Program order tells you
 which one is newer.
 
-**Ends with:** a torture test — random operations, random crash, restart,
-then verify every logical address still reads back what was last
-acknowledged. This is the test that would find real bugs, and the one worth
-talking about.
+**Ended with:** ten crashes in a row on a full, actively-collecting drive —
+31,730 acknowledged writes, 1,943 blocks reclaimed, nothing lost. The crash
+that lands mid-collection needed no special handling: the collector writes
+the new copy before disowning the old, so both survive and the sequence
+numbers settle which one the host was promised.
+
+Recovery cost 488 ms on an 8 MiB drive, and scales with bytes written rather
+than drive size. Projected to 1 TB it is about eight minutes even across 16
+dies in parallel — which is the measured argument for the checkpoint that was
+described here and deliberately not built. The scan has to be correct first;
+a checkpoint is an optimisation over it that still needs a replay scan.
+
+**Not built, and written down as such:** the checkpoint and journal. Also
+open: the scan needs a sequence number per logical page as working memory,
+which is as large as the mapping table it is rebuilding.
+
+
+---
+
+## What is left
+
+Not phases, just the honest list of what this does not do. The README and
+`INTERVIEW.md` carry the same list, because it is worth volunteering.
+
+1. **A recovery checkpoint.** The measured argument for it is in phase 7:
+   about eight minutes to come back from a power cut at 1 TB. Write the
+   firmware's state out periodically, replay only what changed since.
+2. **Amortise map compaction.** One command currently pays ~300 ms to copy
+   the whole live mapping table. Spread it across many commands.
+3. **Shrink the recovery scan's working memory.** It needs four bytes per
+   logical page, as large as the table it rebuilds.
+4. **Sweep the two picked constants**: the static wear-levelling threshold
+   and the map region sizing.
+5. **Model parallelism.** Real controllers interleave across channels and
+   dies; every latency here is a single-die number.

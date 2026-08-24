@@ -413,15 +413,10 @@ uint32_t ftl_lookup(const ftl_dev *ftl, uint32_t lpn)
     return l2p_peek(ftl, lpn);
 }
 
-ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages)
+/* Allocate the map region and the cache, and take the region's blocks off
+ * the free list. Does not touch whatever is currently in ftl->l2p. */
+static ftl_status map_setup(ftl_dev *ftl, uint32_t cache_pages)
 {
-    if (ftl == NULL || ftl->nand == NULL)
-        return FTL_ERR_BOUNDS;
-    if (mode == MAP_FULL)
-        return (ftl->map_mode == MAP_FULL) ? FTL_OK : FTL_ERR_BOUNDS;
-    if (ftl->map_mode == MAP_CACHED || ftl->host_writes > 0 || cache_pages < 1)
-        return FTL_ERR_BOUNDS;
-
     uint32_t ppb = ftl->nand->pages_per_block;
     ftl->entries_per_map = ftl->nand->page_size / (uint32_t)sizeof(uint32_t);
     ftl->num_map_pages =
@@ -441,9 +436,14 @@ ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages)
     uint32_t need = half * 2u;
 
     /* The map region comes out of the spare blocks, not the advertised
-     * capacity. Leave the collector enough room to still work. */
+     * capacity. Leave the collector enough room to still work.
+     *
+     * FTL_ERR_NO_SPACE rather than a bad-argument error on purpose: the
+     * arguments may be perfectly sensible and the drive simply too full to
+     * carve a map region out of what is left. A caller can tell those apart
+     * and do something about the second. */
     if (need + ftl->gc_trigger + 2u >= ftl->free_count)
-        return FTL_ERR_BOUNDS;
+        return FTL_ERR_NO_SPACE;
 
     ftl->map_blocks   = malloc((size_t)need * sizeof(uint32_t));
     ftl->map_ppa      = malloc((size_t)ftl->num_map_pages * sizeof(uint32_t));
@@ -470,18 +470,55 @@ ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages)
 
     for (uint32_t i = 0; i < ftl->num_map_pages; i++)
         ftl->map_ppa[i] = FTL_PPA_NONE;
-    for (uint32_t s = 0; s < cache_pages; s++)
-        ftl->cmt_mpn[s] = FTL_PPA_NONE;
+    for (uint32_t sl = 0; sl < cache_pages; sl++)
+        ftl->cmt_mpn[sl] = FTL_PPA_NONE;
 
     ftl->map_half_blocks = half;
     ftl->map_active_half = 0;
     ftl->map_wp_block    = 0;
     ftl->map_wp_page     = 0;
     ftl->cmt_slots       = cache_pages;
+    return FTL_OK;
+}
 
-    /* The full table is no longer the authority, so it goes away. That is
-     * the point of the exercise: the memory is actually released, not just
-     * accounted differently. */
+/* Write the resident table out as map pages, then release it. */
+static ftl_status map_bootstrap(ftl_dev *ftl)
+{
+    uint32_t *page = (uint32_t *)(void *)ftl->map_scratch;
+
+    for (uint32_t mpn = 0; mpn < ftl->num_map_pages; mpn++) {
+        for (uint32_t i = 0; i < ftl->entries_per_map; i++) {
+            uint32_t lpn = mpn * ftl->entries_per_map + i;
+            page[i] = (lpn < ftl->num_logical_pages)
+                    ? ftl->l2p[lpn] : FTL_PPA_NONE;
+        }
+        ftl_status st = map_page_write(ftl, mpn, page);
+        if (st != FTL_OK)
+            return st;
+    }
+
+    free(ftl->l2p);
+    ftl->l2p = NULL;
+    ftl->map_mode = MAP_CACHED;
+    return FTL_OK;
+}
+
+ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages)
+{
+    if (ftl == NULL || ftl->nand == NULL)
+        return FTL_ERR_BOUNDS;
+    if (mode == MAP_FULL)
+        return (ftl->map_mode == MAP_FULL) ? FTL_OK : FTL_ERR_BOUNDS;
+    if (ftl->map_mode == MAP_CACHED || ftl->host_writes > 0 || cache_pages < 1)
+        return FTL_ERR_BOUNDS;
+
+    ftl_status st = map_setup(ftl, cache_pages);
+    if (st != FTL_OK)
+        return st;
+
+    /* Nothing has been written yet, so there is no table worth keeping: the
+     * directory already says every map page is absent, which means every
+     * logical page is unmapped. Just release the resident copy. */
     free(ftl->l2p);
     ftl->l2p = NULL;
     ftl->map_mode = MAP_CACHED;
@@ -504,6 +541,206 @@ ftl_status ftl_flush_map(ftl_dev *ftl)
             return st;
         ftl->cmt_dirty[s] = 0;
     }
+    return FTL_OK;
+}
+
+
+/* ---- power-loss recovery ------------------------------------------------
+ *
+ * Nothing in RAM survived. The mapping table, the live-page marks, the free
+ * list, the write pointer: all gone. What is left is the flash, and every
+ * page on it carries in its spare bytes the logical page it holds and a
+ * sequence number saying when it was written.
+ *
+ * That is enough. Scan every page; for each logical page keep the physical
+ * copy with the highest sequence number. Everything else is garbage left by
+ * an overwrite or by a collection that did not get to finish.
+ */
+ftl_status ftl_recover(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent,
+                       ftl_map_mode map_mode, uint32_t cache_pages)
+{
+    if (ftl == NULL || nand == NULL)
+        return FTL_ERR_BOUNDS;
+
+    /* Come up as if formatting, then overwrite everything the scan can
+     * determine for itself. */
+    ftl_status st = ftl_init(ftl, nand, op_percent);
+    if (st != FTL_OK)
+        return st;
+
+    uint64_t busy_start = nand->stat_busy_us;
+    uint32_t ppb = nand->pages_per_block;
+    uint32_t nblocks = nand->num_blocks;
+
+    /* Scan working memory, released before returning. Holding a sequence
+     * number per logical page is what lets one pass over the flash settle
+     * every mapping; the alternative is re-reading a page's spare bytes
+     * every time a second copy of the same logical page turns up. */
+    uint32_t *best_seq = calloc(ftl->num_logical_pages, sizeof(uint32_t));
+    uint32_t *written  = calloc(nblocks, sizeof(uint32_t));
+    uint32_t *last_seq = calloc(nblocks, sizeof(uint32_t));
+    uint8_t  *had_map  = calloc(nblocks, sizeof(uint8_t));
+    if (best_seq == NULL || written == NULL || last_seq == NULL ||
+        had_map == NULL) {
+        free(best_seq); free(written); free(last_seq); free(had_map);
+        ftl_free(ftl);
+        return FTL_ERR_NOMEM;
+    }
+
+    /* Nothing is free, nothing is open, until the scan says otherwise. */
+    ftl->free_count = 0;
+    memset(ftl->block_free, 0, nblocks);
+    ftl->bad_blocks_found = 0;
+    ftl->open_block = FTL_NO_BLOCK;
+
+    uint32_t max_seq = 0;
+
+    for (uint32_t b = 0; b < nblocks; b++) {
+        if (nand_is_bad(nand, b)) {
+            ftl->bad_blocks_found++;
+            continue;
+        }
+        ftl->rec_blocks_scanned++;
+
+        for (uint32_t p = 0; p < ppb; p++) {
+            ftl_oob oob;
+            if (nand_read_oob(nand, b, p, &oob) != NAND_OK)
+                break;
+            ftl->rec_pages_scanned++;
+
+            /* Erased flash reads as all ones, so the magic number is absent.
+             * Pages within a block are programmed in order, so the first
+             * unwritten page is the end of this block - there is nothing
+             * after it and no reason to keep reading. */
+            if (oob.magic != FTL_OOB_MAGIC)
+                break;
+
+            written[b] = p + 1u;
+            last_seq[b] = oob.seq;
+            if (oob.seq > max_seq)
+                max_seq = oob.seq;
+
+            if (oob.kind == FTL_PAGE_MAP) {
+                /* A slice of the old mapping table. It is about to be
+                 * superseded by one rebuilt from the data pages themselves,
+                 * so it is only worth noting where it lived. */
+                had_map[b] = 1;
+                ftl->rec_map_pages++;
+                continue;
+            }
+            if (oob.kind != FTL_PAGE_DATA || oob.id >= ftl->num_logical_pages)
+                continue;
+
+            ftl->rec_data_pages++;
+            uint32_t ppa = ppa_of(ftl, b, p);
+
+            if (ftl->l2p[oob.id] == FTL_PPA_NONE) {
+                ftl->l2p[oob.id] = ppa;
+                best_seq[oob.id] = oob.seq;
+            } else if (oob.seq > best_seq[oob.id]) {
+                /* A newer copy of a logical page already seen. The older one
+                 * is what an overwrite, or a collection interrupted partway,
+                 * left behind. */
+                ftl->l2p[oob.id] = ppa;
+                best_seq[oob.id] = oob.seq;
+                ftl->rec_stale_pages++;
+            } else {
+                ftl->rec_stale_pages++;
+            }
+        }
+    }
+
+    /* The mapping is settled, so the live marks follow from it directly. */
+    for (uint32_t lpn = 0; lpn < ftl->num_logical_pages; lpn++) {
+        uint32_t ppa = ftl->l2p[lpn];
+        if (ppa == FTL_PPA_NONE)
+            continue;
+        page_live_set(ftl, ppa, 1);
+        ftl->block_live[ppa_block(ftl, ppa)]++;
+    }
+
+    /* Rebuild the free list, and resume writing where the drive left off.
+     * The block holding the highest sequence number is the one that was open
+     * when the power went; if it still has room, carry on filling it. */
+    uint32_t open_candidate = FTL_NO_BLOCK;
+    uint32_t open_candidate_seq = 0;
+    uint32_t recycled_map = 0;
+
+    for (uint32_t b = 0; b < nblocks; b++) {
+        if (nand_is_bad(nand, b))
+            continue;
+
+        /* The old map region holds nothing of value: the table has just been
+         * rebuilt from the data pages themselves. Erase those blocks, but
+         * hold them back from the free list for a moment. */
+        if (had_map[b] && ftl->block_live[b] == 0) {
+            nand_status ns = nand_erase(nand, b);
+            if (ns != NAND_OK && ns != NAND_ERR_WORN_OUT) {
+                ftl->bad_blocks_found++;
+                continue;
+            }
+            if (nand_is_bad(nand, b)) {
+                ftl->bad_blocks_found++;
+                continue;
+            }
+            written[b] = 0;
+            recycled_map++;
+            continue;                  /* pushed below, after everything else */
+        }
+
+        if (written[b] == 0) {
+            ftl->free_blocks[ftl->free_count++] = b;
+            ftl->block_free[b] = 1;
+            continue;
+        }
+
+        if (written[b] < ppb && last_seq[b] >= open_candidate_seq) {
+            open_candidate = b;
+            open_candidate_seq = last_seq[b];
+        }
+    }
+
+    /* Now put the recycled map blocks on, at the end. map_setup takes blocks
+     * off the tail of the free list, so a drive that already had a map
+     * region gets the same blocks back for the new one. That matters: on a
+     * drive with little spare room there may not be enough free blocks
+     * anywhere else, and carving a map region out of the data pool when the
+     * data pool is nearly full is how recovery would fail on exactly the
+     * drives that most need it to work. */
+    for (uint32_t b = 0; b < nblocks && recycled_map > 0; b++) {
+        if (nand_is_bad(nand, b) || !had_map[b] || written[b] != 0 ||
+            ftl->block_free[b])
+            continue;
+        ftl->free_blocks[ftl->free_count++] = b;
+        ftl->block_free[b] = 1;
+    }
+
+    if (open_candidate != FTL_NO_BLOCK) {
+        ftl->open_block = open_candidate;
+        ftl->open_page  = written[open_candidate];
+        ftl->block_opened[open_candidate] = max_seq;
+    }
+
+    /* Carry on numbering from where the drive stopped, so that anything
+     * written from now on outranks everything already on the flash. */
+    ftl->seq = max_seq;
+
+    free(best_seq);
+    free(written);
+    free(last_seq);
+    free(had_map);
+
+    if (map_mode == MAP_CACHED) {
+        st = map_setup(ftl, cache_pages);
+        if (st == FTL_OK)
+            st = map_bootstrap(ftl);
+        if (st != FTL_OK) {
+            ftl_free(ftl);
+            return st;
+        }
+    }
+
+    ftl->rec_us = nand->stat_busy_us - busy_start;
     return FTL_OK;
 }
 

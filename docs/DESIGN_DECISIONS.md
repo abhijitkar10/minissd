@@ -698,3 +698,138 @@ Claiming a 60× reduction in mapping DRAM while quietly holding a quarter of a
 gigabyte of validity flags would not survive an interview. The bitmap costs
 about twenty lines and is now honestly reported in the DRAM accounting as the
 largest structure left.
+
+---
+
+## Phase 7 — power-loss recovery
+
+### 50. Recovery rebuilds from the data pages, not from the mapping table
+
+**Decided:** the scan reads the spare bytes of every written page and
+reconstructs the mapping from the logical page numbers it finds there. Map
+pages that survive on the flash are recognised and ignored.
+
+**Alternatives:** read the last mapping table written to the map region and
+carry on from it.
+
+**Why:** the table on the flash is always stale. The newest mappings only
+ever existed in the cache, and the cache was in RAM. Trusting the stored
+table would silently lose every write since the last eviction of the map page
+concerned — which is precisely the data a user would notice missing. The data
+pages themselves are the only authority that cannot be out of date, because
+the write that created one is the write being recovered.
+
+### 51. The sequence number is the whole recovery algorithm
+
+**Decided:** every page program stamps a strictly increasing sequence number
+into the spare bytes, and recovery keeps the highest one per logical page.
+
+**Alternatives:** infer recency from position — later block, later page.
+
+**Why:** position does not order anything across blocks, and after a
+collection a page can be anywhere. More importantly, this is what makes a
+crash during garbage collection an ordinary case instead of a special one.
+The collector programs the new copy before disowning the old one, so an
+interrupted collection leaves two copies of the same logical page on the
+flash. Only a global order can say which one the host was promised, and a
+counter is the cheapest global order there is.
+
+The number is 32 bits — four billion page programs — which is enough for a
+simulator and is a limit a real drive would have to think about.
+
+### 52. The scan stops at the first unwritten page in a block
+
+**Decided:** a page whose spare bytes do not carry the magic number ends that
+block, and the scan moves on.
+
+**Alternatives:** read every page of every block.
+
+**Why:** the flash already forbids programming pages out of order within a
+block, so there cannot be anything after the first erased one. It turns
+recovery cost into a function of how much has been written rather than how
+big the drive is — an empty drive costs one read per block instead of one per
+page. It only works because that constraint was enforced from phase 1, which
+is the payoff for having made the model strict early.
+
+### 53. Recovery reads spare bytes only
+
+**Decided:** a separate `nand_read_oob` that fetches the spare area without
+the page contents, and is charged less simulated time.
+
+**Alternatives:** reuse the full-page read.
+
+**Why:** the scan wants metadata and nothing else, and dragging 4 KB along
+for 16 bytes of it would be pointless traffic on a real bus. It also makes
+the cost projection honest: the recovery numbers reflect what the operation
+would actually cost rather than what a convenient shortcut would.
+
+Unlike a full read, this one does not treat an unprogrammed page as an error.
+Firmware coming up after a crash has no idea which pages were written;
+finding out is the entire point, and reading the erased pattern is how.
+
+### 54. The old map region's blocks are reused for the new one
+
+**Decided:** recovery erases the blocks that held map pages and puts them
+back at the *end* of the free list, so the map region gets the same blocks.
+
+**Alternatives:** return them to the data pool and carve a new region from
+wherever there is room.
+
+**Why:** it failed on exactly the drives that matter. The map region comes
+out of the spare capacity, so on a nearly-full drive there is no room to
+carve a new one — and a nearly-full drive is the one most likely to be
+recovering. Handing the old region's blocks back first makes the operation
+succeed whenever it succeeded at format time.
+
+The failure that exposed this now returns `FTL_ERR_NO_SPACE` rather than a
+bad-argument error, because the arguments may be perfectly sensible and the
+drive simply too full.
+
+### 55. Recovery fails closed
+
+**Decided:** any failure inside `ftl_recover` releases everything and leaves
+the caller with a zeroed structure.
+
+**Alternatives:** return an error and leave the partially rebuilt state for
+inspection.
+
+**Why:** a half-recovered FTL is more dangerous than no FTL. Its mapping table
+would be partly populated and would look usable, and writing through it would
+destroy the data the recovery failed to find. Zeroing means the next thing
+that touches it is a null dereference rather than silent corruption — a
+crash at the moment of the mistake instead of data loss discovered later.
+
+### 56. TRIM is left advisory
+
+**Decided:** `ftl_trim` writes nothing to the flash, so a crash resurrects
+the data. There is a test that says so.
+
+**Alternatives:** write a tombstone record for every trimmed range.
+
+**Why:** the specification allows it. NVMe lets a drive return the old
+contents of a deallocated block unless it has committed to deallocated-block
+behaviour. Making it durable turns an operation that currently costs nothing
+into a page program per range, and the benefit is only visible after a crash.
+
+The reason it is worth a test rather than a comment: undefined behaviour that
+nobody has pinned down becomes accidental behaviour, and then someone depends
+on it. The test accepts either answer and rejects corruption, which is the
+actual guarantee.
+
+### 57. A whole-drive scan, and the measurement that condemns it
+
+**Decided:** implement full-scan recovery with no checkpoint, and measure how
+long it takes.
+
+**Alternatives:** build the checkpoint at the same time.
+
+**Why:** the scan is the thing that has to be correct, and it is what a
+checkpoint is an optimisation *over* — a checkpoint still needs a scan to
+replay what changed since. Building it first means the fast path can be
+checked against a known-correct slow one.
+
+And the measurement is worth having on its own. A 1 TB drive needs 268
+million spare-area reads; even across 16 dies in parallel that is about eight
+minutes, after every unclean shutdown, while the operating system waits.
+Knowing the number is the difference between "real drives use checkpoints"
+as a fact somebody told you and as a conclusion you reached.

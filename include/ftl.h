@@ -237,6 +237,15 @@ typedef struct {
     uint64_t *cmt_used;           /* last-used stamp, for LRU */
     uint64_t  cmt_clock;
 
+    /* What the last recovery cost. Zero on a drive that was never
+     * recovered. */
+    uint64_t  rec_blocks_scanned;
+    uint64_t  rec_pages_scanned;   /* spare-area reads issued */
+    uint64_t  rec_data_pages;      /* live and stale data pages found */
+    uint64_t  rec_stale_pages;     /* data pages superseded by a newer copy */
+    uint64_t  rec_map_pages;
+    uint64_t  rec_us;              /* simulated flash time the scan took */
+
     uint64_t  map_hits, map_misses;
     uint64_t  map_reads, map_writes;   /* flash operations on map pages */
     uint64_t  map_evictions, map_compactions;
@@ -290,9 +299,40 @@ ftl_status ftl_set_wl(ftl_dev *ftl, ftl_wl_policy policy, uint32_t threshold);
  * drive. */
 ftl_status ftl_set_map(ftl_dev *ftl, ftl_map_mode mode, uint32_t cache_pages);
 
-/* Write every modified map page back to flash. A clean shutdown does this;
- * phase 7 is about what happens when there is no clean shutdown. */
+/* Write every modified map page back to flash. This is what a clean
+ * shutdown does. ftl_recover is what happens when there was not one. */
 ftl_status ftl_flush_map(ftl_dev *ftl);
+
+/* Bring a drive back up after an unclean shutdown, with nothing in RAM.
+ *
+ * Everything the firmware knew - the mapping table, which pages are still
+ * live, which blocks are free, where it was writing - lived in volatile
+ * memory and is gone. All that survives is the flash itself.
+ *
+ * The rebuild works because every page carries, in its spare bytes, the
+ * logical page number it holds and a sequence number saying when it was
+ * written. Scanning those recovers the mapping: for each logical page, the
+ * physical copy with the highest sequence number is the current one, and
+ * every earlier copy is garbage left behind by an overwrite or by a
+ * collection that did not finish.
+ *
+ * That last part is what makes this safe across a crash in the middle of
+ * garbage collection. The collector programs the new copy before it disowns
+ * the old one, so a crash in between leaves two copies of the same logical
+ * page on the flash - and the sequence numbers say without ambiguity which
+ * one the host was promised.
+ *
+ * The drive comes up configured the way the arguments say, not the way it
+ * was before: this layer has no superblock, so capacity and mapping mode are
+ * assumed known. A real drive keeps them in a reserved area written at
+ * format time.
+ *
+ * Takes an uninitialised ftl_dev and a nand_dev holding the surviving flash.
+ * Erase counts are assumed to have survived with the chip; real firmware
+ * stores them per block and recovers them the same way it recovers
+ * everything else. */
+ftl_status ftl_recover(ftl_dev *ftl, nand_dev *nand, uint32_t op_percent,
+                       ftl_map_mode map_mode, uint32_t cache_pages);
 
 /* Controller DRAM this configuration needs, in bytes, and where it goes.
  * Any of the out pointers may be NULL. */

@@ -4,6 +4,64 @@ What was built, when, and what it measured. Newest entry at the top.
 
 ---
 
+## 2026-08-25 — Phase 7: power-loss recovery
+
+**Built:** `nand_read_oob` (spare-area-only read, cheaper than a full one),
+`ftl_recover`, map-region reuse across recovery, `tests/test_recover.c`
+(14,852 checks), `tools/demo_recover.c`. `map_setup` split out of
+`ftl_set_map` so recovery can reuse it while keeping a rebuilt table.
+
+**What it does:** throws away every byte of firmware RAM, then rebuilds the
+whole drive state by scanning the spare bytes of every written page. For each
+logical page it keeps the copy with the highest sequence number; the rest are
+overwrites or relocations a collection never finished. It also resumes the
+write pointer where the drive left off, rebuilds the free list, and — if the
+drive was running with the mapping table paged — reuses the old map region's
+blocks for the new one.
+
+**Measured** (8 MiB drive, 512 blocks × 32 pages × 512 B, 20% OP):
+
+| drive full | live pages | pages scanned | stale found | scan time |
+|---|---|---|---|---|
+| 10% | 1,312 | 6,627 | 5,000 | 198.8 ms |
+| 25% | 3,280 | 8,534 | 5,000 | 256.0 ms |
+| 50% | 6,560 | 11,711 | 5,000 | 351.3 ms |
+| 75% | 9,840 | 14,889 | 5,000 | 446.7 ms |
+| 100% | 13,120 | 16,283 | 3,159 | 488.5 ms |
+
+Projected full-scan recovery on real drives (4 KB pages, 16 dies parallel):
+
+| capacity | pages to read | serial | 16-way |
+|---|---|---|---|
+| 128 GB | 33.5 M | 1,007 s | 1.0 min |
+| 512 GB | 134 M | 4,027 s | 4.2 min |
+| **1 TB** | **268 M** | **8,053 s** | **8.4 min** |
+| 4 TB | 1.07 B | 32,212 s | 33.6 min |
+
+- **Ten crashes in a row on a full, actively-collecting drive: 31,730
+  acknowledged writes, 1,943 blocks reclaimed, nothing lost.**
+- A crash mid-collection needs no special handling. The collector writes the
+  new copy before disowning the old, so both exist and the sequence numbers
+  settle it. That ordering was chosen in phase 2 for a different reason.
+- Scan cost tracks bytes written, not drive size: programming order within a
+  block means the first page with no metadata ends the block.
+- TRIM is advisory and does not survive a crash. Legal under NVMe; there is a
+  test pinning it down.
+
+**Two bugs found and fixed while building it:** recovery carved a *new* map
+region from the free list, which fails on exactly the nearly-full drives that
+most need recovery — fixed by recycling the old region's blocks. And the test
+drive's geometry made the map region 11% of the whole drive, which is what
+surfaced it.
+
+**Known gaps:** no checkpoint, so recovery is O(drive size). The scan needs a
+sequence number per logical page as working memory — as large as the mapping
+table it rebuilds, which does not scale.
+
+**Next:** the checkpoint. The 8.4-minute number is the argument for it.
+
+---
+
 ## 2026-08-23 — Phase 6: mapping cache and latency
 
 **Built:** `MAP_FULL` / `MAP_CACHED` modes, `ftl_set_map`, `ftl_flush_map`,

@@ -18,9 +18,9 @@ the code print.** Run `make test`, look at the output, then talk.
 > measurement: I can change over-provisioning or the garbage-collection
 > policy and watch write amplification move.
 
-*(Two of the three layers are built. Say what is done, not what is planned —
-"I'm on phase 7, power-loss recovery" is a perfectly good answer, and it
-invites the follow-up you actually want.)*
+*(All seven phases are done. What is not done is written down too — see the
+end of this document and the bottom of the README. Volunteering the gaps is
+worth more than hoping nobody asks.)*
 
 ---
 
@@ -599,9 +599,126 @@ I would do.
 
 ---
 
-## Questions to be ready for, but not yet answerable
+## Phase 7 questions
 
-Do not bluff these. "That's the next phase" is a fine answer.
+### "What happens if the power goes out?"
 
-- What happens if power is lost midway through a garbage-collection copy?
-- How long does the drive take to come back after an unclean shutdown?
+Everything the firmware knows is in volatile memory — the mapping table,
+which pages are live, which blocks are free, where it was writing. All of it
+is gone. What survives is the flash.
+
+That turns out to be enough, because every page carries in its spare bytes
+the logical page number it holds and a sequence number saying when it was
+written. Recovery scans those, and for each logical page keeps the copy with
+the highest sequence number. Everything else is garbage left by an overwrite,
+or by a collection that did not finish.
+
+The guarantee is the one a filesystem needs: every *acknowledged* write
+survives. A write still in flight when the power went may or may not have
+landed, and either answer is correct.
+
+### "What if the power goes out in the middle of a garbage collection?"
+
+Nothing special happens, and that is the point of the design.
+
+The collector programs the new copy of a page before it disowns the old one.
+So a crash in between leaves two copies of the same logical page on the
+flash, both with valid metadata, both claiming the same logical address. The
+sequence numbers resolve it: the higher one is the copy the host was
+promised, and the lower one is garbage.
+
+I did not have to add anything for this case. It falls out of the write
+ordering, which was chosen in phase 2 for a different reason — so that a
+failed write could never lose the old data.
+
+### "How do you know that actually works?"
+
+The torture test fills a drive, then crashes it ten times in a row while it
+is full and actively collecting. Each round writes a random burst, throws
+away every byte of RAM the firmware had, recovers, and verifies every logical
+page against a shadow model. Across the run: 31,730 acknowledged writes,
+1,943 blocks reclaimed, nothing lost.
+
+There is also a targeted test that builds the two-copies case deliberately
+and checks both copies really are on the flash claiming the same logical page
+before crashing — otherwise it would pass without proving anything.
+
+### "How long does recovery take?"
+
+On an 8 MiB drive, about 490 ms of flash time to read the spare bytes of
+16,000 pages.
+
+It scales with how much has been written, not how big the drive is, because
+pages go into a block in order — so the first page with no metadata ends that
+block and there is no reason to read past it. An empty drive costs one read
+per block instead of one per page.
+
+Scaled up it is untenable. A 1 TB drive is 268 million spare-area reads;
+even across 16 dies in parallel that is about eight minutes, after every
+unclean shutdown, with the operating system waiting.
+
+### "So how would a real drive do it?"
+
+It writes a checkpoint of its state periodically and replays only what
+changed since, which turns a whole-drive scan into a short one. I did not
+build that, deliberately: the scan is the part that has to be *correct*, and
+a checkpoint is an optimisation over it that still needs a replay scan. Having
+the slow correct version first means the fast one can be checked against it.
+
+The eight-minute number is why I would build it next.
+
+### "Why not just read back the mapping table you stored on flash?"
+
+Because it is always stale. The newest mappings only ever existed in the
+cache, and the cache was in RAM. Trusting the stored table would silently
+lose every write since the map page concerned was last evicted — which is
+exactly the data someone would notice missing.
+
+Recovery recognises the stored map pages and skips them, then writes a fresh
+table out from what it rebuilt.
+
+### "Does TRIM survive a crash?"
+
+No, and that is deliberate. `ftl_trim` only forgets a mapping in RAM — it
+writes nothing — so after a crash the page comes back, because the data and
+its metadata are still sitting on the flash.
+
+That is legal: NVMe lets a drive return the old contents of a deallocated
+block unless it has committed to deallocated-block behaviour. Making it
+durable would turn a free operation into a page program per trimmed range.
+
+There is a test for it, which accepts either answer and rejects corruption.
+Undefined behaviour nobody has pinned down becomes accidental behaviour, and
+then something starts depending on it.
+
+### "What is the weakest part of your recovery?"
+
+Two things.
+
+There is no checkpoint, so recovery is O(drive). That is the eight minutes.
+
+And the scan needs a sequence number per logical page as working memory —
+four bytes each, the same size as the mapping table it is rebuilding. On a
+drive too small to hold its own mapping table in RAM, that is a real problem,
+and it would need either a multi-pass scan or a different algorithm. I know
+about it; I have not solved it.
+
+---
+
+## What this project does not do
+
+Volunteer these. A project presented as finished is usually hiding something,
+and saying the gaps out loud is worth more than hoping nobody looks.
+
+- **No recovery checkpoint.** Coming back reads the whole drive: about eight
+  minutes at 1 TB, measured.
+- **Map compaction is not amortised.** One unlucky command copies the whole
+  live mapping table and pays ~300 ms — the largest tail in the system.
+- **TRIM does not survive a crash.** Legal, but a drive advertising
+  deallocated-block behaviour would need a durable record.
+- **Two knobs were picked, not swept**: the static wear-levelling threshold
+  (16) and the map region sizing (4× the table).
+- **One die, no parallelism.** Real controllers interleave across channels and
+  dies. Every latency here is a single-die number.
+- **No ECC, no read disturb, no retention modelling.** The flash model is
+  strict about program/erase rules and silent about everything analogue.
